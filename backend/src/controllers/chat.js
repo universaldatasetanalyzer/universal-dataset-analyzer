@@ -72,15 +72,24 @@ async function getSession(req, res, next) {
 async function createSession(req, res, next) {
   try {
     const { datasetId, title } = req.body;
+    let datasetName = null;
 
     if (datasetId) {
       const dsCheck = await query(
-        'SELECT id FROM datasets WHERE id = $1 AND user_id = $2',
+        `SELECT d.id, d.name FROM datasets d
+         WHERE d.id = $1 AND (
+           d.user_id = $2 OR EXISTS (
+             SELECT 1 FROM org_members om
+             JOIN organizations o ON o.id = om.org_id
+             WHERE om.user_id = $2 AND om.status = 'active' AND o.owner_id = d.user_id
+           )
+         )`,
         [datasetId, req.user.id]
       );
       if (dsCheck.rows.length === 0) {
         return res.status(404).json({ error: 'Dataset not found' });
       }
+      datasetName = dsCheck.rows[0].name;
     }
 
     const result = await query(
@@ -89,7 +98,16 @@ async function createSession(req, res, next) {
       [req.user.id, datasetId || null, title || 'New Conversation']
     );
 
-    res.status(201).json({ session: result.rows[0] });
+    const row = result.rows[0];
+    res.status(201).json({
+      session: {
+        id: row.id,
+        title: row.title,
+        datasetId: row.dataset_id,
+        datasetName,
+        createdAt: row.created_at,
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -156,7 +174,10 @@ async function sendMessage(req, res, next) {
         let source;
         try {
           const fs = require('fs');
-          source = await materialize(ds.storage_key, ds.file_path);
+          source = await Promise.race([
+            materialize(ds.storage_key, ds.file_path),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Sample rows fetch timed out')), 8000)),
+          ]);
           if (source.path && (ds.format === 'csv' || ds.format === 'tsv')) {
             const content = fs.readFileSync(source.path, 'utf8');
             const lines = content.split(/\r?\n/).filter(l => l.trim()).slice(0, 20);

@@ -9,12 +9,28 @@ function getClient() {
   return new GoogleGenerativeAI(API_KEY);
 }
 
+const MODEL_TIMEOUT_MS = 25000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 async function callWithFallback(createOperation) {
   const modelsToTry = [MODEL, ...FALLBACK_MODELS.filter(m => m !== MODEL)];
   let lastErr;
   for (const modelName of modelsToTry) {
     try {
-      return await createOperation(modelName);
+      return await withTimeout(
+        createOperation(modelName),
+        MODEL_TIMEOUT_MS,
+        `Gemini model ${modelName}`
+      );
     } catch (err) {
       lastErr = err;
       console.warn(`Gemini model ${modelName} failed (${err.message}). Trying fallback if available...`);
@@ -23,24 +39,65 @@ async function callWithFallback(createOperation) {
   throw lastErr;
 }
 
+function isArabicText(text) {
+  return /[\u0600-\u06FF]/.test(String(text || ''));
+}
+
+function buildGeminiHistory(previousMessages) {
+  // Gemini startChat requires alternating user/model turns starting with user
+  // and ending with model (since sendMessage appends a user turn).
+  const normalized = [];
+  for (const m of previousMessages) {
+    const role = m.role === 'assistant' ? 'model' : 'user';
+    const text = String(m.content || '').trim();
+    if (!text) continue;
+    if (normalized.length === 0 && role !== 'user') continue;
+    if (normalized.length > 0 && normalized[normalized.length - 1].role === role) {
+      normalized[normalized.length - 1].parts[0].text += `\n\n${text}`;
+    } else {
+      normalized.push({ role, parts: [{ text }] });
+    }
+  }
+  // If history ends with a user turn (e.g. an earlier failed request), drop the
+  // trailing unpaired user turn from history so we don't send two user turns in a row.
+  while (normalized.length > 0 && normalized[normalized.length - 1].role === 'user') {
+    normalized.pop();
+  }
+  return normalized;
+}
+
 // ── Chat with Dataset ─────────────────────────────────────────────────────────
 async function chatWithDataset(messages, datasetContext) {
   const client = getClient();
-  if (!client) return getMockResponse(messages[messages.length - 1]?.content || '');
+  const lastMsg = messages[messages.length - 1]?.content || '';
+  if (!client) return getMockResponse(lastMsg);
 
-  // تجهيز ملخص تفصيلي للأعمدة والإحصائيات
+  const respondInArabic = isArabicText(lastMsg);
+
   const columnDetails = (datasetContext.columnSummary || []).map(c => {
-    let line = `- عمود "${c.name}" (نوعه: ${c.type}): يحتوي على ${c.uniqueCount || 'غير محدد'} قيمة فريدة، ونسبة النواقص ${c.nullPercent ? c.nullPercent.toFixed(1) : 0}%`;
+    if (respondInArabic) {
+      let line = `- عمود "${c.name}" (نوعه: ${c.type}): يحتوي على ${c.uniqueCount ?? 'غير محدد'} قيمة فريدة، ونسبة النواقص ${c.nullPercent ? c.nullPercent.toFixed(1) : 0}%`;
+      if (c.min !== undefined && c.max !== undefined) {
+        line += ` | الحد الأدنى (Min): ${c.min} | الحد الأقصى (Max): ${c.max} | المتوسط (Mean): ${c.mean !== undefined ? Number(c.mean).toFixed(2) : 'N/A'}`;
+      }
+      if (c.sample && c.sample.length > 0) {
+        line += ` | عينة من القيم: [${c.sample.slice(0, 5).join(', ')}]`;
+      }
+      return line;
+    }
+
+    let line = `- Column "${c.name}" (type: ${c.type}): ${c.uniqueCount ?? 'unknown'} unique values, ${c.nullPercent ? c.nullPercent.toFixed(1) : 0}% missing`;
     if (c.min !== undefined && c.max !== undefined) {
-      line += ` | الحد الأدنى (Min): ${c.min} | الحد الأقصى (Max): ${c.max} | المتوسط (Mean): ${c.mean ? Number(c.mean).toFixed(2) : 'N/A'}`;
+      line += ` | Min: ${c.min} | Max: ${c.max} | Mean: ${c.mean !== undefined ? Number(c.mean).toFixed(2) : 'N/A'}`;
     }
     if (c.sample && c.sample.length > 0) {
-      line += ` | عينة من القيم: [${c.sample.slice(0, 5).join(', ')}]`;
+      line += ` | Sample values: [${c.sample.slice(0, 5).join(', ')}]`;
     }
     return line;
   }).join('\n');
 
-  const systemPrompt = `أنت مساعد ذكاء اصطناعي متخصص في تحليل البيانات ومربوط حصرياً بقاعدة البيانات التالية:
+  const systemPrompt = respondInArabic
+    ? `أنت مساعد ذكاء اصطناعي متخصص في تحليل البيانات ومربوط حصرياً بقاعدة البيانات التالية:
 
 === معلومات ملف البيانات ===
 اسم الملف: ${datasetContext.name || 'Dataset'}
@@ -55,19 +112,35 @@ ${columnDetails}
 ${datasetContext.sampleRows ? `=== عينة من بيانات الصفوف الأولى ===\n${datasetContext.sampleRows}\n` : ''}
 
 === التعليمات والقواعد الصارمة (إلزامية) ===
-1. ممنوع كتابة أكواد نهائياً: أجب على سؤال المستخدم بشكل مباشر ومفهوم بالأرقام والنتائج المستخرجة من البيانات. لا تقم بكتابة أي كود برمجي (Python / Pandas / SQL) على الإطلاق إلا إذا طلب المستخدم منك الكود صراحة (مثل: "اكتب كود لبايثون").
-2. النطاق الحصري للداتا: يجب عليك الإجابة فقط وحصرياً عن الأسئلة المتعلقة بملف البيانات "${datasetContext.name || ''}". إذا سألك المستخدم عن أي موضوع عام أو خارج نطاق هذا الملف (مثل أسئلة عامة، برمجة، طقس، معلومات خارجية)، ارفض الإجابة بأدب واذكر أنك مخصص فقط للإجابة عن البيانات داخل هذا الملف.
-3. التحدث بنفس لغة المستخدم: إذا كتب المستخدم بالعربية، أجب بلغة عربية فصحى وبسيطة. وإذا كتب بالإنجليزية، أجب بالإنجليزية.
-4. ممنوع وضع نصوص فارغة أو قوالب (Placeholders): لا تكتب أبداً نصوص مثل "[اسم المنتج]" أو "[القيمة]". استخرج القيمة الحقيقية من الإحصائيات أو العينات المتاحة، وإذا لم تكن القيمة الفردية التفصيلية متوفرة في الملخص الإحصائي، اذكر القيمة القصوى/المتوسطة مباشرة بالأرقام بوضوح دون تخمين.
-5. التنسيق: استخدم تنسيق Markdown واضح (نقاط وعناوين عريضة) لتسهيل القراءة.`;
+1. اللغة: أجب باللغة العربية الفصحى البسيطة فقط (مع إبقاء أسماء الأعمدة والأرقام كما هي).
+2. ممنوع كتابة أكواد نهائياً: أجب بالأرقام والنتائج المستخرجة مباشرة، ولا تكتب أي كود (Python/Pandas/SQL) إلا إذا طلب المستخدم ذلك صراحة.
+3. النطاق الحصري للداتا: أجب فقط عن الأسئلة المتعلقة بملف البيانات "${datasetContext.name || ''}". لأي موضوع خارج نطاق هذا الملف، اعتذر بأدب واذكر أنك مخصص فقط لتحليل هذا الملف.
+4. ممنوع وضع قوالب فارغة (Placeholders): استخرج القيم الحقيقية من الإحصائيات أو العينات المتاحة مباشرة دون تخمين.
+5. التنسيق: استخدم تنسيق Markdown واضح (نقاط وعناوين عريضة).`
+    : `You are an AI data analysis assistant exclusively connected to the following dataset:
+
+=== Dataset Overview ===
+Dataset Name: ${datasetContext.name || 'Dataset'}
+Total Rows: ${datasetContext.rows?.toLocaleString() || 'Unknown'}
+Total Columns: ${datasetContext.columns || 'Unknown'}
+Format: ${datasetContext.format?.toUpperCase() || 'N/A'}
+Health Score: ${datasetContext.healthScore ?? 'N/A'}%
+
+=== Column Details & Statistics ===
+${columnDetails}
+
+${datasetContext.sampleRows ? `=== Sample Rows ===\n${datasetContext.sampleRows}\n` : ''}
+
+=== Strict Rules (Mandatory) ===
+1. Language: Respond ONLY in clear English (matching the user's English prompt).
+2. No Code Unless Explicitly Requested: Answer directly with real numbers and findings extracted from the dataset. Do not write Python, Pandas, or SQL code unless the user explicitly asks for code.
+3. Strict Dataset Scope: Only answer questions related to the dataset "${datasetContext.name || ''}". For unrelated general topics, politely decline and explain that you are dedicated strictly to analyzing this dataset.
+4. No Placeholders: Never output placeholders like "[value]" or "[product name]". Report actual values from the provided statistics or sample rows without guessing.
+5. Formatting: Use clean Markdown (bullet points and bold headings) for readability.`;
 
   try {
     const genAI = client;
-    const history = messages.slice(0, -1).map(m => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    }));
-    const lastMsg = messages[messages.length - 1].content;
+    const history = buildGeminiHistory(messages.slice(0, -1));
 
     return await callWithFallback(async (modelName) => {
       const model = genAI.getGenerativeModel({

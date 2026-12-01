@@ -32,6 +32,7 @@ interface RequestOptions {
   method?: string;
   body?: unknown;
   headers?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -42,11 +43,27 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const res = await fetch(`${BASE_URL}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+  const controller = options.timeoutMs ? new AbortController() : undefined;
+  const timer = controller && options.timeoutMs
+    ? window.setTimeout(() => controller.abort(), options.timeoutMs)
+    : undefined;
+
+  let res: Response;
+  try {
+    res = await fetch(`${BASE_URL}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: controller?.signal,
+    });
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    if (timer) window.clearTimeout(timer);
+  }
 
   if (res.status === 401) {
     clearToken();
@@ -212,7 +229,7 @@ export const chatApi = {
 
   sendMessage: (sessionId: string, message: string) =>
     request<{ message: Message }>(`/chat/sessions/${sessionId}/messages`, {
-      method: 'POST', body: { message },
+      method: 'POST', body: { message }, timeoutMs: 60000,
     }),
 
   deleteSession: (id: string) => request(`/chat/sessions/${id}`, { method: 'DELETE' }),

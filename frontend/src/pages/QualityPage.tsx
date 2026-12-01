@@ -105,13 +105,14 @@ export const QualityPage: React.FC = () => {
           <Card className="p-6">
             <h2 className="font-display font-semibold text-base mb-4">Issue Distribution</h2>
             <div className="flex items-center gap-6">
-              <ResponsiveContainer width={160} height={160}>
-                <PieChart>
+              <div className="w-[160px] h-[160px] flex-shrink-0">
+                <PieChart width={160} height={160}>
                   <Pie data={pieData} cx="50%" cy="50%" innerRadius={45} outerRadius={70} dataKey="value" stroke="none">
                     {pieData.map((entry, i) => <Cell key={i} fill={entry.fill} />)}
                   </Pie>
+                  <Tooltip formatter={(v: unknown, name: unknown) => [Number(v).toLocaleString(), String(name)]} />
                 </PieChart>
-              </ResponsiveContainer>
+              </div>
               <div className="flex-1 space-y-2.5">
                 {pieData.map((item) => (
                   <div key={item.name} className="flex items-center justify-between">
