@@ -179,24 +179,27 @@ async function analyzeDataset(datasetId, filePath, format, storageKey) {
     const result = await callPython('/analyze', filePath, { format, datasetId });
     validateShape(result.summary?.rowCount, result.summary?.columnCount);
 
+    // Replace previous analysis snapshots so re-analysis (promote/sync) stays fresh
+    await query(
+      `DELETE FROM analysis_results WHERE dataset_id = $1 AND result_type IN ('summary', 'quality', 'visualization', 'insights')`,
+      [datasetId]
+    );
+
     // Store summary
     await query(
-      `INSERT INTO analysis_results (dataset_id, result_type, result_data) VALUES ($1, 'summary', $2)
-       ON CONFLICT DO NOTHING`,
+      `INSERT INTO analysis_results (dataset_id, result_type, result_data) VALUES ($1, 'summary', $2)`,
       [datasetId, JSON.stringify(result.summary)]
     );
 
     // Store quality
     await query(
-      `INSERT INTO analysis_results (dataset_id, result_type, result_data) VALUES ($1, 'quality', $2)
-       ON CONFLICT DO NOTHING`,
+      `INSERT INTO analysis_results (dataset_id, result_type, result_data) VALUES ($1, 'quality', $2)`,
       [datasetId, JSON.stringify(result.quality)]
     );
 
     // Store visualization data
     await query(
-      `INSERT INTO analysis_results (dataset_id, result_type, result_data) VALUES ($1, 'visualization', $2)
-       ON CONFLICT DO NOTHING`,
+      `INSERT INTO analysis_results (dataset_id, result_type, result_data) VALUES ($1, 'visualization', $2)`,
       [datasetId, JSON.stringify(result.visualization)]
     );
 
@@ -281,4 +284,86 @@ async function generateInsights(datasetId, filePath, summaryData) {
   }
 }
 
-module.exports = { analyzeDataset, cleanDataset, generateInsights };
+async function queryDataset(datasetId, filePath, querySpec, options = {}) {
+  const releaseSlot = acquireAnalysisSlot();
+  try {
+    return await callPython('/query', filePath, {
+      querySpec,
+      datasetId,
+      format: options.format || path.extname(filePath).slice(1) || 'csv',
+    }, options);
+  } finally {
+    releaseSlot();
+  }
+}
+
+async function forecastDataset(filePath, format, params, options = {}) {
+  const releaseSlot = acquireAnalysisSlot();
+  try {
+    return await callPython('/forecast', filePath, {
+      format: format || path.extname(filePath).slice(1) || 'csv',
+      dateColumn: params.dateColumn,
+      valueColumn: params.valueColumn,
+      periods: String(params.periods || 6),
+      agg: params.agg || 'sum',
+      freq: params.freq || 'auto',
+    }, options);
+  } finally {
+    releaseSlot();
+  }
+}
+
+async function compareDatasets(fileA, formatA, nameA, fileB, formatB, nameB, options = {}) {
+  const releaseSlot = acquireAnalysisSlot();
+  const maxAttempts = 3;
+  const retryDelay = 15000;
+  let lastError;
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const form = new FormData();
+      form.append('fileA', fs.createReadStream(fileA));
+      form.append('fileB', fs.createReadStream(fileB));
+      form.append('formatA', formatA || path.extname(fileA).slice(1) || 'csv');
+      form.append('formatB', formatB || path.extname(fileB).slice(1) || 'csv');
+      form.append('nameA', nameA || 'Dataset A');
+      form.append('nameB', nameB || 'Dataset B');
+
+      try {
+        try {
+          await warmPythonService(options.requestId);
+        } catch (warmErr) {
+          console.warn(`[PythonService] warm-up failed before /compare: ${warmErr.message}`);
+        }
+        const formLength = await getFormDataLength(form);
+        return await callPythonWithWakeup('/compare', {
+          method: 'POST',
+          headers: {
+            ...form.getHeaders(),
+            'Content-Length': String(formLength),
+            ...(options.requestId ? { 'x-request-id': options.requestId } : {}),
+            ...(process.env.PYTHON_SERVICE_TOKEN ? { 'x-internal-service-token': process.env.PYTHON_SERVICE_TOKEN } : {}),
+          },
+          body: form,
+        });
+      } catch (error) {
+        lastError = error;
+        const shouldRetry = attempt < maxAttempts
+          && (isTransientPythonError(error) || isTransientPythonStatus(error.status));
+        if (!shouldRetry) throw error;
+        await wait(retryDelay);
+      }
+    }
+    throw lastError;
+  } finally {
+    releaseSlot();
+  }
+}
+
+module.exports = {
+  analyzeDataset,
+  cleanDataset,
+  generateInsights,
+  queryDataset,
+  forecastDataset,
+  compareDatasets,
+};

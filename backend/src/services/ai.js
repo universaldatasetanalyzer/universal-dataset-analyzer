@@ -9,7 +9,7 @@ function getClient() {
   return new GoogleGenerativeAI(API_KEY);
 }
 
-const MODEL_TIMEOUT_MS = 25000;
+const MODEL_TIMEOUT_MS = 15000;
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -66,8 +66,60 @@ function buildGeminiHistory(previousMessages) {
   return normalized;
 }
 
+// ── Plan Safe Structured Query for Python-Powered Chat ────────────────────────
+async function planDatasetQuery(userMessage, datasetContext) {
+  const client = getClient();
+  if (!client || !datasetContext?.columnSummary?.length) return { needsQuery: false };
+
+  const schemaDesc = datasetContext.columnSummary
+    .map(c => `${c.name} (${c.type})`)
+    .join(', ');
+
+  const prompt = `You are a query planner for a tabular dataset.
+Available columns (use EXACT column names only): ${schemaDesc}
+User question: "${userMessage}"
+
+Decide if answering accurately requires running an exact filter, aggregation, group-by, top-N ranking, or chart on the full dataset (for example: totals by category, averages by region, filtered counts, monthly trends, or explicit chart requests).
+If the question is only asking for general column names, basic summary stats already known, or non-computational explanations, return {"needsQuery": false}.
+
+Otherwise return ONLY valid JSON:
+{
+  "needsQuery": true,
+  "querySpec": {
+    "title": "Short descriptive chart/table title",
+    "filters": [{"column": "exact_col", "op": "eq|neq|gt|gte|lt|lte|contains|not_null", "value": "..."}],
+    "groupBy": "exact_col_or_null",
+    "dateGranularity": "day|month|year|null",
+    "metrics": [{"column": "exact_col_or_null", "agg": "sum|mean|median|min|max|count|nunique", "alias": "short_label"}],
+    "chartType": "bar|line|pie|scatter|table",
+    "sortBy": "alias_or_col_or_null",
+    "sortOrder": "desc|asc",
+    "limit": 15
+  }
+}`;
+
+  try {
+    const text = await callWithFallback(async (modelName) => {
+      const model = client.getGenerativeModel({
+        model: modelName,
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+      });
+      const res = await model.generateContent(prompt);
+      return res.response.text();
+    });
+    const parsed = JSON.parse(text);
+    if (parsed?.needsQuery && parsed?.querySpec) {
+      return { needsQuery: true, querySpec: parsed.querySpec };
+    }
+    return { needsQuery: false };
+  } catch (err) {
+    console.warn('Query planner skipped:', err.message);
+    return { needsQuery: false };
+  }
+}
+
 // ── Chat with Dataset ─────────────────────────────────────────────────────────
-async function chatWithDataset(messages, datasetContext) {
+async function chatWithDataset(messages, datasetContext, computedResult = null) {
   const client = getClient();
   const lastMsg = messages[messages.length - 1]?.content || '';
   if (!client) return getMockResponse(lastMsg);
@@ -96,6 +148,24 @@ async function chatWithDataset(messages, datasetContext) {
     return line;
   }).join('\n');
 
+  const computedBlockAr = computedResult
+    ? `\n=== نتائج الحساب الدقيق على كامل ملف البيانات (استخدم هذه الأرقام بدقة 100%) ===\n${JSON.stringify({
+        totalRows: computedResult.totalRows,
+        matchedRows: computedResult.matchedRows,
+        scalars: computedResult.scalars,
+        rows: (computedResult.rows || []).slice(0, 15),
+      }, null, 2)}\n`
+    : '';
+
+  const computedBlockEn = computedResult
+    ? `\n=== Exact Computed Results on Full Dataset (MUST use these exact figures) ===\n${JSON.stringify({
+        totalRows: computedResult.totalRows,
+        matchedRows: computedResult.matchedRows,
+        scalars: computedResult.scalars,
+        rows: (computedResult.rows || []).slice(0, 15),
+      }, null, 2)}\n`
+    : '';
+
   const systemPrompt = respondInArabic
     ? `أنت مساعد ذكاء اصطناعي متخصص في تحليل البيانات ومربوط حصرياً بقاعدة البيانات التالية:
 
@@ -108,14 +178,14 @@ async function chatWithDataset(messages, datasetContext) {
 
 === تفاصيل الأعمدة والإحصائيات ===
 ${columnDetails}
-
+${computedBlockAr}
 ${datasetContext.sampleRows ? `=== عينة من بيانات الصفوف الأولى ===\n${datasetContext.sampleRows}\n` : ''}
 
 === التعليمات والقواعد الصارمة (إلزامية) ===
 1. اللغة: أجب باللغة العربية الفصحى البسيطة فقط (مع إبقاء أسماء الأعمدة والأرقام كما هي).
 2. ممنوع كتابة أكواد نهائياً: أجب بالأرقام والنتائج المستخرجة مباشرة، ولا تكتب أي كود (Python/Pandas/SQL) إلا إذا طلب المستخدم ذلك صراحة.
 3. النطاق الحصري للداتا: أجب فقط عن الأسئلة المتعلقة بملف البيانات "${datasetContext.name || ''}". لأي موضوع خارج نطاق هذا الملف، اعتذر بأدب واذكر أنك مخصص فقط لتحليل هذا الملف.
-4. ممنوع وضع قوالب فارغة (Placeholders): استخرج القيم الحقيقية من الإحصائيات أو العينات المتاحة مباشرة دون تخمين.
+4. ممنوع وضع قوالب فارغة (Placeholders): استخرج القيم الحقيقية من الإحصائيات أو نتائج الحساب الدقيق مباشرة دون تخمين.
 5. التنسيق: استخدم تنسيق Markdown واضح (نقاط وعناوين عريضة).`
     : `You are an AI data analysis assistant exclusively connected to the following dataset:
 
@@ -128,14 +198,14 @@ Health Score: ${datasetContext.healthScore ?? 'N/A'}%
 
 === Column Details & Statistics ===
 ${columnDetails}
-
+${computedBlockEn}
 ${datasetContext.sampleRows ? `=== Sample Rows ===\n${datasetContext.sampleRows}\n` : ''}
 
 === Strict Rules (Mandatory) ===
 1. Language: Respond ONLY in clear English (matching the user's English prompt).
 2. No Code Unless Explicitly Requested: Answer directly with real numbers and findings extracted from the dataset. Do not write Python, Pandas, or SQL code unless the user explicitly asks for code.
 3. Strict Dataset Scope: Only answer questions related to the dataset "${datasetContext.name || ''}". For unrelated general topics, politely decline and explain that you are dedicated strictly to analyzing this dataset.
-4. No Placeholders: Never output placeholders like "[value]" or "[product name]". Report actual values from the provided statistics or sample rows without guessing.
+4. No Placeholders: Never output placeholders like "[value]" or "[product name]". Report actual values from the provided statistics or exact computed results without guessing.
 5. Formatting: Use clean Markdown (bullet points and bold headings) for readability.`;
 
   try {
@@ -280,4 +350,36 @@ function getMockInsights(ctx) {
   };
 }
 
-module.exports = { chatWithDataset, generateAIInsights };
+async function generateComparisonSummary(comparison, language = 'en') {
+  const client = getClient();
+  if (!client) {
+    return language === 'ar'
+      ? `تمت مقارنة "${comparison.datasetA?.name}" مع "${comparison.datasetB?.name}": تغيّر عدد الصفوف بمقدار ${comparison.overview?.rowsDiff ?? 0} وتغيّرت درجة الصحة بمقدار ${comparison.overview?.healthDiff ?? 0} نقطة.`
+      : `Compared "${comparison.datasetA?.name}" vs "${comparison.datasetB?.name}": rows changed by ${comparison.overview?.rowsDiff ?? 0} and health score changed by ${comparison.overview?.healthDiff ?? 0} points.`;
+  }
+
+  const prompt = `You are a concise executive data analyst. Summarize the key changes between Dataset A and Dataset B in 3-5 crisp bullet points with exact numbers and percentages.
+${language === 'ar' ? 'Write in Modern Standard Arabic while keeping column names and numbers clear.' : 'Write in clear English.'}
+
+Comparison Data:
+${JSON.stringify({
+  datasetA: comparison.datasetA,
+  datasetB: comparison.datasetB,
+  overview: comparison.overview,
+  schema: comparison.schema,
+  numericDiffs: (comparison.numericDiffs || []).slice(0, 8),
+}, null, 2)}`;
+
+  try {
+    return await callWithFallback(async (modelName) => {
+      const model = client.getGenerativeModel({ model: modelName });
+      const res = await model.generateContent(prompt);
+      return res.response.text();
+    });
+  } catch (err) {
+    console.warn('Comparison AI summary failed:', err.message);
+    return null;
+  }
+}
+
+module.exports = { chatWithDataset, generateAIInsights, planDatasetQuery, generateComparisonSummary };

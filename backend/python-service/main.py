@@ -582,6 +582,30 @@ async def analyze(
         os.unlink(temp_path)
 
 
+def quick_health_score(df: pd.DataFrame) -> int:
+    issues = []
+    for col in df.columns:
+        if pd.api.types.is_numeric_dtype(df[col]):
+            oc = detect_outliers_iqr(df[col])
+            if oc > 0:
+                issues.append({"type": "outlier", "count": oc})
+    return compute_health_score(df, issues)
+
+
+def safe_json_value(v: Any) -> Any:
+    if v is None:
+        return None
+    if isinstance(v, (np.floating, float)):
+        if np.isnan(v) or np.isinf(v):
+            return None
+        return round(float(v), 4)
+    if isinstance(v, (np.integer, int)):
+        return int(v)
+    if isinstance(v, (np.bool_, bool)):
+        return bool(v)
+    return str(v)
+
+
 @app.post("/clean")
 async def clean(
     file: UploadFile = File(...),
@@ -599,6 +623,7 @@ async def clean(
 
         original_rows = len(df)
         original_cols = len(df.columns)
+        health_score_before = quick_health_score(df)
         applied = []
 
         # ── Fill missing values ───────────────────────────────────────────────
@@ -669,13 +694,26 @@ async def clean(
                     "changed": before - len(df),
                 })
             elif method == "cap":
+                before_series = df[col].copy()
                 df[col] = df[col].clip(lower, upper)
-                changed = int(((df[col] == lower) | (df[col] == upper)).sum())
+                changed = int((df[col] != before_series).sum())
                 applied.append({
                     "op":      f"cap_outliers.{col}",
                     "before":  before,
                     "after":   len(df),
-                    "changed": changed,  # BUG FIX: كان دايماً 0
+                    "changed": changed,
+                })
+            elif method == "winsorize":
+                p05 = df[col].quantile(0.05)
+                p95 = df[col].quantile(0.95)
+                before_series = df[col].copy()
+                df[col] = df[col].clip(p05, p95)
+                changed = int((df[col] != before_series).sum())
+                applied.append({
+                    "op":      f"winsorize_outliers.{col}",
+                    "before":  before,
+                    "after":   len(df),
+                    "changed": changed,
                 })
 
         # ── Text operations ───────────────────────────────────────────────────
@@ -731,14 +769,17 @@ async def clean(
                 })
 
         final_rows, final_cols = df.shape
+        health_score_after = quick_health_score(df)
         result = {
-            "applied":      applied,
-            "rowsBefore":   original_rows,
-            "rowsAfter":    final_rows,
-            "colsBefore":   original_cols,
-            "colsAfter":    final_cols,
-            "rowsRemoved":  original_rows - final_rows,
-            "colsRemoved":  original_cols - final_cols,   # BUG FIX إضافة
+            "applied":           applied,
+            "rowsBefore":        original_rows,
+            "rowsAfter":         final_rows,
+            "colsBefore":        original_cols,
+            "colsAfter":         final_cols,
+            "rowsRemoved":       original_rows - final_rows,
+            "colsRemoved":       original_cols - final_cols,
+            "healthScoreBefore": health_score_before,
+            "healthScoreAfter":  health_score_after,
         }
 
         if not ops.get("preview", False):
@@ -798,6 +839,493 @@ async def insights(
         }
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail=f"Invalid summaryData JSON: {e.msg}")
+    except ValueError as e:
+        status = 413 if "exceeds the" in str(e) else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.unlink(temp_path)
+
+
+def apply_filters(df: pd.DataFrame, filters: list) -> pd.DataFrame:
+    filtered = df
+    for flt in (filters or []):
+        col = flt.get("column")
+        op = str(flt.get("op", "eq")).lower()
+        val = flt.get("value")
+        if not col or col not in filtered.columns:
+            continue
+        series = filtered[col]
+        try:
+            if op == "eq":
+                if pd.api.types.is_numeric_dtype(series):
+                    filtered = filtered[series == float(val)]
+                else:
+                    filtered = filtered[series.astype(str).str.lower() == str(val).lower()]
+            elif op == "neq":
+                if pd.api.types.is_numeric_dtype(series):
+                    filtered = filtered[series != float(val)]
+                else:
+                    filtered = filtered[series.astype(str).str.lower() != str(val).lower()]
+            elif op == "gt":
+                filtered = filtered[pd.to_numeric(series, errors="coerce") > float(val)]
+            elif op == "gte":
+                filtered = filtered[pd.to_numeric(series, errors="coerce") >= float(val)]
+            elif op == "lt":
+                filtered = filtered[pd.to_numeric(series, errors="coerce") < float(val)]
+            elif op == "lte":
+                filtered = filtered[pd.to_numeric(series, errors="coerce") <= float(val)]
+            elif op == "contains":
+                filtered = filtered[series.astype(str).str.contains(str(val), case=False, na=False, regex=False)]
+            elif op == "in" and isinstance(val, list):
+                lower_vals = {str(v).lower() for v in val}
+                filtered = filtered[series.astype(str).str.lower().isin(lower_vals)]
+            elif op == "not_null":
+                filtered = filtered[series.notna()]
+            elif op == "is_null":
+                filtered = filtered[series.isna()]
+        except Exception:
+            continue
+    return filtered
+
+
+@app.post("/query")
+async def query_dataset(
+    file: UploadFile = File(...),
+    querySpec: str = Form(...),
+    format: str = Form(...),
+    datasetId: str = Form(...),
+    internal_token: Optional[str] = Header(default=None, alias="x-internal-service-token"),
+):
+    """
+    Safe structured query engine for Python-Powered Chat and Custom Chart Builder.
+    Executes exact Pandas filters, group-bys, aggregations, sorting, and chart extraction
+    without arbitrary code execution.
+    """
+    verify_internal_service_token(internal_token)
+    temp_path = await save_upload(file)
+    try:
+        spec = json.loads(querySpec)
+        df = load_dataframe(temp_path, format)
+        validate_dataframe_shape(df)
+
+        total_rows = len(df)
+        filtered = apply_filters(df, spec.get("filters", []))
+        matched_rows = len(filtered)
+
+        group_by = spec.get("groupBy")
+        date_granularity = spec.get("dateGranularity")  # 'day' | 'month' | 'year'
+        metrics = spec.get("metrics") or []
+        chart_type = spec.get("chartType") or "bar"
+        sort_by = spec.get("sortBy")
+        sort_order = str(spec.get("sortOrder", "desc")).lower()
+        limit = max(1, min(int(spec.get("limit", 25)), 100))
+
+        # Scatter mode: raw x/y pairs
+        if chart_type == "scatter":
+            x_col = spec.get("xColumn") or group_by
+            y_col = spec.get("yColumn") or (metrics[0].get("column") if metrics else None)
+            if not x_col or not y_col or x_col not in filtered.columns or y_col not in filtered.columns:
+                raise ValueError("Valid xColumn and yColumn are required for scatter chart")
+            sub = filtered[[x_col, y_col]].apply(pd.to_numeric, errors="coerce").dropna().head(300)
+            points = [{"x": safe_json_value(r[x_col]), "y": safe_json_value(r[y_col])} for _, r in sub.iterrows()]
+            return {
+                "totalRows": total_rows,
+                "matchedRows": matched_rows,
+                "rows": points[:50],
+                "chart": {
+                    "type": "scatter",
+                    "title": spec.get("title") or f"{x_col} vs {y_col}",
+                    "xKey": "x",
+                    "yKey": "y",
+                    "xLabel": x_col,
+                    "yLabel": y_col,
+                    "data": points,
+                },
+            }
+
+        # Grouped aggregation
+        if group_by and group_by in filtered.columns:
+            work = filtered.copy()
+            group_col = group_by
+            if date_granularity in ("day", "month", "year"):
+                dt = pd.to_datetime(work[group_by], errors="coerce")
+                freq_map = {"day": "D", "month": "M", "year": "Y"}
+                work["__period__"] = dt.dt.to_period(freq_map[date_granularity]).astype(str)
+                work = work[dt.notna()]
+                group_col = "__period__"
+
+            if not metrics:
+                grouped = work.groupby(group_col, dropna=False).size().reset_index(name="count")
+                metric_keys = ["count"]
+            else:
+                agg_frames = []
+                metric_keys = []
+                for idx, m in enumerate(metrics[:4]):
+                    m_col = m.get("column")
+                    agg = str(m.get("agg", "count")).lower()
+                    alias = m.get("alias") or (f"{agg}_{m_col}" if m_col else "count")
+                    if agg == "count" and (not m_col or m_col not in work.columns):
+                        s = work.groupby(group_col, dropna=False).size().rename(alias)
+                    else:
+                        if not m_col or m_col not in work.columns:
+                            continue
+                        if agg in ("sum", "mean", "median", "min", "max"):
+                            work[f"__num_{idx}"] = pd.to_numeric(work[m_col], errors="coerce")
+                            s = getattr(work.groupby(group_col, dropna=False)[f"__num_{idx}"], agg)().rename(alias)
+                        elif agg == "nunique":
+                            s = work.groupby(group_col, dropna=False)[m_col].nunique().rename(alias)
+                        else:
+                            s = work.groupby(group_col, dropna=False)[m_col].count().rename(alias)
+                    agg_frames.append(s)
+                    metric_keys.append(alias)
+                if not agg_frames:
+                    grouped = work.groupby(group_col, dropna=False).size().reset_index(name="count")
+                    metric_keys = ["count"]
+                else:
+                    grouped = pd.concat(agg_frames, axis=1).reset_index()
+
+            grouped = grouped.rename(columns={group_col: group_by})
+            target_sort = sort_by if sort_by in grouped.columns else (group_by if date_granularity else metric_keys[0])
+            ascending = sort_order == "asc" or (sort_by is None and bool(date_granularity))
+            grouped = grouped.sort_values(by=target_sort, ascending=ascending).head(limit)
+
+            rows_out = [
+                {str(k): safe_json_value(v) for k, v in rec.items()}
+                for rec in grouped.to_dict("records")
+            ]
+
+            y_key = metric_keys[0]
+            return {
+                "totalRows": total_rows,
+                "matchedRows": matched_rows,
+                "columns": list(grouped.columns),
+                "rows": rows_out,
+                "chart": {
+                    "type": chart_type if chart_type in ("bar", "line", "pie") else "bar",
+                    "title": spec.get("title") or f"{y_key} by {group_by}",
+                    "xKey": group_by,
+                    "yKey": y_key,
+                    "data": rows_out,
+                },
+            }
+
+        # Ungrouped scalar summary metrics
+        summary_scalars: Dict[str, Any] = {"matchedRows": matched_rows, "totalRows": total_rows}
+        for m in metrics[:6]:
+            m_col = m.get("column")
+            agg = str(m.get("agg", "count")).lower()
+            alias = m.get("alias") or (f"{agg}_{m_col}" if m_col else "count")
+            if agg == "count" and (not m_col or m_col not in filtered.columns):
+                summary_scalars[alias] = matched_rows
+            elif m_col and m_col in filtered.columns:
+                if agg in ("sum", "mean", "median", "min", "max"):
+                    num = pd.to_numeric(filtered[m_col], errors="coerce").dropna()
+                    summary_scalars[alias] = safe_json_value(getattr(num, agg)()) if len(num) > 0 else None
+                elif agg == "nunique":
+                    summary_scalars[alias] = int(filtered[m_col].nunique())
+                else:
+                    summary_scalars[alias] = int(filtered[m_col].count())
+
+        # Optional raw top/bottom rows
+        select_cols = [c for c in (spec.get("columns") or []) if c in filtered.columns]
+        view_df = filtered[select_cols] if select_cols else filtered
+        if sort_by and sort_by in view_df.columns:
+            view_df = view_df.sort_values(by=sort_by, ascending=(sort_order == "asc"))
+        preview_rows = [
+            {str(k): safe_json_value(v) for k, v in rec.items()}
+            for rec in view_df.head(min(limit, 20)).replace({np.nan: None}).to_dict("records")
+        ]
+
+        return {
+            "totalRows": total_rows,
+            "matchedRows": matched_rows,
+            "scalars": summary_scalars,
+            "columns": list(view_df.columns),
+            "rows": preview_rows,
+            "chart": None,
+        }
+
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid querySpec JSON: {e.msg}")
+    except ValueError as e:
+        status = 413 if "exceeds the" in str(e) else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.unlink(temp_path)
+
+
+@app.post("/compare")
+async def compare_datasets(
+    fileA: UploadFile = File(...),
+    fileB: UploadFile = File(...),
+    formatA: str = Form(...),
+    formatB: str = Form(...),
+    nameA: str = Form("Dataset A"),
+    nameB: str = Form("Dataset B"),
+    internal_token: Optional[str] = Header(default=None, alias="x-internal-service-token"),
+):
+    """Compare two datasets (period-over-period or before/after diff)."""
+    verify_internal_service_token(internal_token)
+    path_a = await save_upload(fileA)
+    path_b = await save_upload(fileB)
+    try:
+        df_a = load_dataframe(path_a, formatA)
+        df_b = load_dataframe(path_b, formatB)
+        validate_dataframe_shape(df_a)
+        validate_dataframe_shape(df_b)
+
+        rows_a, cols_a = df_a.shape
+        rows_b, cols_b = df_b.shape
+        health_a = quick_health_score(df_a)
+        health_b = quick_health_score(df_b)
+
+        cols_set_a = set(df_a.columns)
+        cols_set_b = set(df_b.columns)
+        common_cols = [c for c in df_a.columns if c in cols_set_b]
+        added_cols = [c for c in df_b.columns if c not in cols_set_a]
+        removed_cols = [c for c in df_a.columns if c not in cols_set_b]
+
+        def pct_change(a_val: float, b_val: float) -> Optional[float]:
+            if a_val is None or b_val is None or a_val == 0:
+                return None
+            return round(((b_val - a_val) / abs(a_val)) * 100, 2)
+
+        numeric_diffs = []
+        category_shifts = []
+        type_changes = []
+
+        for col in common_cols:
+            t_a = detect_column_type(df_a[col])
+            t_b = detect_column_type(df_b[col])
+            if t_a != t_b:
+                type_changes.append({"column": str(col), "typeA": t_a, "typeB": t_b})
+
+            null_pct_a = round(float(df_a[col].isnull().mean() * 100), 2)
+            null_pct_b = round(float(df_b[col].isnull().mean() * 100), 2)
+
+            if pd.api.types.is_numeric_dtype(df_a[col]) and pd.api.types.is_numeric_dtype(df_b[col]):
+                s_a = df_a[col].dropna()
+                s_b = df_b[col].dropna()
+                mean_a = safe_json_value(s_a.mean()) if len(s_a) else None
+                mean_b = safe_json_value(s_b.mean()) if len(s_b) else None
+                sum_a = safe_json_value(s_a.sum()) if len(s_a) else None
+                sum_b = safe_json_value(s_b.sum()) if len(s_b) else None
+                median_a = safe_json_value(s_a.median()) if len(s_a) else None
+                median_b = safe_json_value(s_b.median()) if len(s_b) else None
+                numeric_diffs.append({
+                    "column": str(col),
+                    "meanA": mean_a,
+                    "meanB": mean_b,
+                    "meanPctChange": pct_change(mean_a, mean_b),
+                    "sumA": sum_a,
+                    "sumB": sum_b,
+                    "sumPctChange": pct_change(sum_a, sum_b),
+                    "medianA": median_a,
+                    "medianB": median_b,
+                    "missingPctA": null_pct_a,
+                    "missingPctB": null_pct_b,
+                })
+            elif t_a == "categorical" or t_b == "categorical":
+                vc_a = df_a[col].astype(str).value_counts().head(8)
+                vc_b = df_b[col].astype(str).value_counts().head(8)
+                top_keys = list(dict.fromkeys(list(vc_a.index) + list(vc_b.index)))[:8]
+                items = []
+                for k in top_keys:
+                    ca = int(vc_a.get(k, 0))
+                    cb = int(vc_b.get(k, 0))
+                    items.append({
+                        "category": str(k),
+                        "countA": ca,
+                        "countB": cb,
+                        "delta": cb - ca,
+                        "pctChange": pct_change(ca, cb),
+                    })
+                category_shifts.append({
+                    "column": str(col),
+                    "uniqueA": int(df_a[col].nunique()),
+                    "uniqueB": int(df_b[col].nunique()),
+                    "items": items,
+                })
+
+        return {
+            "datasetA": {"name": nameA, "rows": rows_a, "columns": cols_a, "healthScore": health_a, "missingTotal": int(df_a.isnull().sum().sum()), "duplicates": int(df_a.duplicated().sum())},
+            "datasetB": {"name": nameB, "rows": rows_b, "columns": cols_b, "healthScore": health_b, "missingTotal": int(df_b.isnull().sum().sum()), "duplicates": int(df_b.duplicated().sum())},
+            "overview": {
+                "rowsDiff": rows_b - rows_a,
+                "rowsPctChange": pct_change(rows_a, rows_b),
+                "colsDiff": cols_b - cols_a,
+                "healthDiff": health_b - health_a,
+            },
+            "schema": {
+                "commonColumns": [str(c) for c in common_cols],
+                "addedColumns": [str(c) for c in added_cols],
+                "removedColumns": [str(c) for c in removed_cols],
+                "typeChanges": type_changes,
+            },
+            "numericDiffs": numeric_diffs,
+            "categoryShifts": category_shifts[:5],
+        }
+
+    except ValueError as e:
+        status = 413 if "exceeds the" in str(e) else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        os.unlink(path_a)
+        os.unlink(path_b)
+
+
+@app.post("/forecast")
+async def forecast_dataset(
+    file: UploadFile = File(...),
+    format: str = Form(...),
+    dateColumn: str = Form(...),
+    valueColumn: str = Form(...),
+    periods: int = Form(6),
+    agg: str = Form("sum"),
+    freq: str = Form("auto"),
+    internal_token: Optional[str] = Header(default=None, alias="x-internal-service-token"),
+):
+    """1-Click Time-Series Forecasting with trend + seasonality and 95% confidence interval."""
+    verify_internal_service_token(internal_token)
+    temp_path = await save_upload(file)
+    try:
+        from sklearn.linear_model import Ridge
+
+        df = load_dataframe(temp_path, format)
+        validate_dataframe_shape(df)
+
+        if dateColumn not in df.columns:
+            raise ValueError(f"Date column '{dateColumn}' not found")
+        if valueColumn not in df.columns:
+            raise ValueError(f"Value column '{valueColumn}' not found")
+
+        periods = max(1, min(int(periods), 24))
+        work = df[[dateColumn, valueColumn]].copy()
+        work["__dt__"] = pd.to_datetime(work[dateColumn], errors="coerce")
+        work["__val__"] = pd.to_numeric(work[valueColumn], errors="coerce")
+        work = work.dropna(subset=["__dt__", "__val__"]).sort_values("__dt__")
+
+        if len(work) < 4:
+            raise ValueError("At least 4 valid date/value records are required for forecasting")
+
+        span_days = (work["__dt__"].max() - work["__dt__"].min()).days
+        chosen_freq = freq.upper() if freq and freq.lower() != "auto" else (
+            "M" if span_days >= 120 else ("W" if span_days >= 28 else "D")
+        )
+        if chosen_freq not in ("D", "W", "M"):
+            chosen_freq = "M"
+
+        work["__period__"] = work["__dt__"].dt.to_period(chosen_freq)
+        agg_fn = agg if agg in ("sum", "mean", "median", "count") else "sum"
+        grouped = getattr(work.groupby("__period__")["__val__"], agg_fn)().sort_index()
+
+        # Reindex continuous periods if not huge
+        if len(grouped) >= 3:
+            full_idx = pd.period_range(grouped.index.min(), grouped.index.max(), freq=chosen_freq)
+            if len(full_idx) <= 500:
+                grouped = grouped.reindex(full_idx).interpolate(method="linear").bfill().ffill()
+
+        if len(grouped) < 3:
+            raise ValueError("At least 3 distinct time periods are required for forecasting")
+
+        n = len(grouped)
+        y = grouped.values.astype(float)
+        t = np.arange(n, dtype=float)
+
+        season_len = 12 if chosen_freq == "M" else (52 if chosen_freq == "W" else 7)
+        use_season = n >= max(6, season_len // 2)
+
+        def make_features(t_arr: np.ndarray) -> np.ndarray:
+            cols = [t_arr]
+            if use_season:
+                cols.append(np.sin(2 * np.pi * t_arr / season_len))
+                cols.append(np.cos(2 * np.pi * t_arr / season_len))
+            return np.column_stack(cols)
+
+        X_train = make_features(t)
+        model = Ridge(alpha=1.0)
+        model.fit(X_train, y)
+        y_fit = model.predict(X_train)
+        residuals = y - y_fit
+        std_err = float(np.std(residuals, ddof=1)) if n > 2 else float(np.std(residuals))
+
+        ss_res = float(np.sum(residuals ** 2))
+        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+        r2 = round(max(0.0, 1.0 - ss_res / ss_tot), 3) if ss_tot > 0 else 0.0
+
+        t_future = np.arange(n, n + periods, dtype=float)
+        X_future = make_features(t_future)
+        y_pred = model.predict(X_future)
+
+        # Keep non-negative if all historical data is non-negative
+        all_non_neg = bool(np.all(y >= 0))
+
+        last_period = grouped.index[-1]
+        future_periods = pd.period_range(last_period + 1, periods=periods, freq=chosen_freq)
+
+        series = []
+        for p, actual_val in zip(grouped.index, y):
+            series.append({
+                "date": str(p),
+                "actual": safe_json_value(actual_val),
+                "predicted": None,
+                "lower": None,
+                "upper": None,
+            })
+
+        # Bridge point so chart line connects smoothly
+        if series:
+            series[-1]["predicted"] = series[-1]["actual"]
+
+        forecast_values = []
+        for idx, (p, pred_val) in enumerate(zip(future_periods, y_pred)):
+            val = float(pred_val)
+            # Confidence interval widens slightly with horizon
+            margin = 1.96 * std_err * np.sqrt(1.0 + (idx + 1) / max(n, 1))
+            low = val - margin
+            high = val + margin
+            if all_non_neg:
+                val = max(0.0, val)
+                low = max(0.0, low)
+                high = max(0.0, high)
+            forecast_values.append(val)
+            series.append({
+                "date": str(p),
+                "actual": None,
+                "predicted": safe_json_value(val),
+                "lower": safe_json_value(low),
+                "upper": safe_json_value(high),
+            })
+
+        avg_hist = float(np.mean(y))
+        avg_fc = float(np.mean(forecast_values)) if forecast_values else avg_hist
+        growth_pct = round(((avg_fc - avg_hist) / abs(avg_hist)) * 100, 2) if avg_hist != 0 else 0.0
+        trend_dir = "up" if growth_pct > 2 else ("down" if growth_pct < -2 else "stable")
+
+        return {
+            "dateColumn": dateColumn,
+            "valueColumn": valueColumn,
+            "frequency": {"D": "Daily", "W": "Weekly", "M": "Monthly"}[chosen_freq],
+            "aggregation": agg_fn,
+            "periods": periods,
+            "historicalCount": n,
+            "metrics": {
+                "trendDirection": trend_dir,
+                "growthPct": growth_pct,
+                "r2Score": r2,
+                "avgHistorical": safe_json_value(avg_hist),
+                "avgForecast": safe_json_value(avg_fc),
+                "projectedTotal": safe_json_value(sum(forecast_values)),
+            },
+            "series": series,
+        }
+
     except ValueError as e:
         status = 413 if "exceeds the" in str(e) else 400
         raise HTTPException(status_code=status, detail=str(e))

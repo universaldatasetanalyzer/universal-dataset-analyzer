@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Send, Sparkles, Plus, Trash2, Database, RefreshCw, MessageSquare } from 'lucide-react';
+import { Send, Sparkles, Plus, Trash2, Database, RefreshCw, MessageSquare, Cpu } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { chatApi, datasetsApi, type ChatSession, type Message, type Dataset } from '../services/api';
 import { Card } from '../components/ui';
+import { DynamicChart } from '../components/charts/DynamicChart';
 import { useStore } from '../store';
 
 export const ChatPage: React.FC = () => {
-  const { selectedDataset } = useStore();
+  const { selectedDataset, language } = useStore();
   const [sessions, setSessions]       = useState<ChatSession[]>([]);
   const [activeSession, setActiveSession] = useState<ChatSession | null>(null);
   const [messages, setMessages]       = useState<Message[]>([]);
@@ -87,12 +88,19 @@ export const ChatPage: React.FC = () => {
     } finally { setSending(false); }
   }
 
-  const suggestions = [
-    'What are the main columns in this dataset?',
-    'How many missing values are there?',
-    'What are the key statistics?',
-    'Are there any outliers?',
-  ];
+  const suggestions = language === 'ar'
+    ? [
+        'ما هي الأعمدة الرئيسية في هذا الملف؟',
+        'احسب الإجمالي والمتوسط لكل فئة واعرض رسم بياني',
+        'ما هي أعلى 5 قيم في البيانات؟',
+        'هل توجد قيم مفقودة أو شاذة؟',
+      ]
+    : [
+        'What are the main columns in this dataset?',
+        'Calculate totals and averages by category and chart it',
+        'What are the top 5 records by the main numeric column?',
+        'How many missing values and outliers are there?',
+      ];
 
   const selectedDsName = datasets.find(d => d.id === selectedDs)?.name;
 
@@ -249,14 +257,51 @@ export const ChatPage: React.FC = () => {
                         <Sparkles className="w-3.5 h-3.5 text-white" />
                       </div>
                     )}
-                    <div className={`max-w-[75%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                    <div className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
                       msg.role === 'user'
                         ? 'bg-brand-500 text-white rounded-tr-sm'
                         : 'bg-surface-100 dark:bg-surface-800 rounded-tl-sm text-surface-800 dark:text-surface-200'
                     }`}>
                       {msg.role === 'assistant' ? (
-                        <div className="prose prose-sm dark:prose-invert max-w-none prose-p:my-1 prose-headings:my-1">
-                          <ReactMarkdown>{msg.content}</ReactMarkdown>
+                        <div className="space-y-3">
+                          {msg.metadata?.computed && (
+                            <div className="inline-flex items-center gap-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                              <Cpu className="w-3 h-3" />
+                              {language === 'ar'
+                                ? `حساب Python دقيق (${msg.metadata.matchedRows?.toLocaleString() ?? ''} صف)`
+                                : `Exact Python Calculation (${msg.metadata.matchedRows?.toLocaleString() ?? ''} rows)`}
+                            </div>
+                          )}
+                          <div className="prose prose-sm dark:prose-invert max-w-none prose-p:my-1 prose-headings:my-1">
+                            <ReactMarkdown>{msg.content}</ReactMarkdown>
+                          </div>
+                          {msg.metadata?.chart && (
+                            <div className="p-3 rounded-xl bg-white dark:bg-surface-900 border border-surface-200 dark:border-surface-700">
+                              <DynamicChart chart={msg.metadata.chart} height={220} />
+                            </div>
+                          )}
+                          {msg.metadata?.table && msg.metadata.table.length > 0 && !msg.metadata?.chart && (
+                            <div className="overflow-x-auto rounded-xl border border-surface-200 dark:border-surface-700 bg-white dark:bg-surface-900">
+                              <table className="text-xs w-full">
+                                <thead>
+                                  <tr className="bg-surface-50 dark:bg-surface-800">
+                                    {Object.keys(msg.metadata.table[0]).slice(0, 6).map(k => (
+                                      <th key={k} className="px-2.5 py-1.5 text-left font-medium text-surface-500 whitespace-nowrap">{k}</th>
+                                    ))}
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {msg.metadata.table.slice(0, 8).map((row, idx) => (
+                                    <tr key={idx} className="border-t border-surface-100 dark:border-surface-800">
+                                      {Object.values(row).slice(0, 6).map((v, j) => (
+                                        <td key={j} className="px-2.5 py-1.5 whitespace-nowrap">{String(v ?? '')}</td>
+                                      ))}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
                         </div>
                       ) : msg.content}
                     </div>

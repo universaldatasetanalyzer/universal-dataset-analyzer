@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Upload, X, CheckCircle2, AlertCircle, Clock, Database, ArrowRight, Trash2, Lock, Sparkles } from 'lucide-react';
+import { Upload, X, CheckCircle2, AlertCircle, Clock, Database, ArrowRight, Trash2, Lock, Sparkles, Link2, RefreshCw } from 'lucide-react';
 import { Card, Badge, Progress } from '../components/ui';
 import { datasetsApi, formatBytes, formatDate, type Dataset } from '../services/api';
 import { useStore } from '../store';
@@ -20,8 +20,13 @@ const ACCEPTED = ['.csv', '.xlsx', '.xls', '.tsv', '.json'];
 export const UploadPage: React.FC = () => {
   const [dragging, setDragging] = useState(false);
   const [files, setFiles] = useState<UploadFile[]>([]);
-  const { datasets, setDatasets, setSelectedDataset, authUser } = useStore();
+  const { datasets, setDatasets, setSelectedDataset, authUser, language } = useStore();
   const [loadingHistory, setLoadingHistory] = useState(true);
+  const [importUrl, setImportUrl] = useState('');
+  const [importName, setImportName] = useState('');
+  const [importingUrl, setImportingUrl] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [syncingId, setSyncingId] = useState<string | null>(null);
   const navigate = useNavigate();
   const isPro = authUser?.plan === 'pro';
 
@@ -80,6 +85,37 @@ export const UploadPage: React.FC = () => {
 
   const handleInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.length) startUpload(Array.from(e.target.files));
+  };
+
+  const handleImportUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importUrl.trim() || !isPro) return;
+    setImportingUrl(true);
+    setImportError('');
+    try {
+      const res = await datasetsApi.importUrl(importUrl.trim(), importName.trim() || undefined);
+      setSelectedDataset(res.dataset);
+      setImportUrl('');
+      setImportName('');
+      await refreshHistory();
+    } catch (err: unknown) {
+      setImportError(err instanceof Error ? err.message : 'Failed to import from URL');
+    } finally {
+      setImportingUrl(false);
+    }
+  };
+
+  const handleSyncDataset = async (id: string) => {
+    setSyncingId(id);
+    try {
+      const res = await datasetsApi.sync(id);
+      if (useStore.getState().selectedDataset?.id === id) setSelectedDataset(res.dataset);
+      await refreshHistory();
+    } catch (err) {
+      console.error('Sync failed:', err);
+    } finally {
+      setSyncingId(null);
+    }
   };
 
   const removeFile = (id: string) => setFiles(prev => prev.filter(f => f.id !== id));
@@ -161,6 +197,46 @@ export const UploadPage: React.FC = () => {
         )}
       </div>
 
+      {isPro && (
+        <Card className="p-5">
+          <div className="flex items-center gap-2 mb-3">
+            <Link2 className="w-4 h-4 text-brand-500" />
+            <h3 className="text-sm font-semibold">Import from Google Sheets / URL</h3>
+          </div>
+          <p className="text-xs text-surface-400 mb-3">
+            {language === 'ar'
+              ? 'الصق رابط Google Sheet عام (أي شخص لديه الرابط) أو رابط ملف CSV/JSON/Excel مباشر للمزامنة التلقائية في أي وقت.'
+              : 'Paste a public Google Sheet link ("Anyone with the link → Viewer") or direct CSV/JSON/Excel URL — sync & re-analyze with 1 click anytime.'}
+          </p>
+          <form onSubmit={handleImportUrl} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <input
+              type="url"
+              required
+              value={importUrl}
+              onChange={e => setImportUrl(e.target.value)}
+              placeholder="https://docs.google.com/spreadsheets/d/... or https://.../data.csv"
+              className="input sm:col-span-7 text-xs py-2"
+            />
+            <input
+              type="text"
+              value={importName}
+              onChange={e => setImportName(e.target.value)}
+              placeholder={language === 'ar' ? 'اسم الملف (اختياري)' : 'Dataset name (optional)'}
+              className="input sm:col-span-3 text-xs py-2"
+            />
+            <button
+              type="submit"
+              disabled={importingUrl || !importUrl.trim()}
+              className="btn-primary sm:col-span-2 text-xs py-2 flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              {importingUrl ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+              {language === 'ar' ? 'استيراد' : 'Import'}
+            </button>
+          </form>
+          {importError && <p className="text-xs text-red-500 mt-2">{importError}</p>}
+        </Card>
+      )}
+
       <AnimatePresence>
         {files.length > 0 && (
           <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
@@ -231,12 +307,24 @@ export const UploadPage: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <p className="text-sm font-medium truncate">{ds.name}</p>
                       {ds.isDemo && <Badge variant="purple">Demo</Badge>}
+                      {ds.sourceUrl && <Badge variant="blue">Live URL</Badge>}
                     </div>
                     <p className="text-xs text-surface-400">{formatBytes(ds.size)} · {(ds.rows || 0).toLocaleString()} rows · {formatDate(ds.uploadedAt)}</p>
                   </div>
                   <Badge variant={ds.status === 'ready' ? 'green' : ds.status === 'processing' ? 'yellow' : 'red'}>
                     {ds.status}
                   </Badge>
+                  {ds.sourceUrl && (
+                    <button
+                      onClick={() => handleSyncDataset(ds.id)}
+                      disabled={syncingId === ds.id}
+                      title="Sync & Re-analyze from live URL"
+                      className="text-xs px-2.5 py-1 rounded-lg border border-brand-200 dark:border-brand-800 text-brand-500 hover:bg-brand-50 dark:hover:bg-brand-950/30 flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${syncingId === ds.id ? 'animate-spin' : ''}`} />
+                      Sync
+                    </button>
+                  )}
                   <button onClick={() => deleteDataset(ds.id)}
                     className="text-surface-300 hover:text-red-500 transition-colors opacity-0 group-hover:opacity-100 ml-1">
                     <Trash2 className="w-4 h-4" />

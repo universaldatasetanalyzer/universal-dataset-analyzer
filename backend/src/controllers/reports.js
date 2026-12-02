@@ -1,13 +1,25 @@
+const crypto = require('crypto');
 const { query } = require('../db');
 const { createNotification } = require('../services/notifications');
 const { putBuffer, readBuffer, deleteObject, createObjectKey, exists } = require('../services/storage');
 
 const REPORT_TYPES = new Set(['full', 'quality', 'summary', 'executive']);
 
+function sanitizeBrandLogo(logo) {
+  if (!logo || typeof logo !== 'string') return null;
+  const trimmed = logo.trim();
+  if (trimmed.length > 400000) return null;
+  if (/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/.test(trimmed)) return trimmed;
+  if (/^https:\/\/[^\s"'<>]+$/i.test(trimmed)) return trimmed;
+  return null;
+}
+
 async function getReports(req, res, next) {
   try {
     const result = await query(
-      `SELECT r.id, r.name, r.dataset_id, r.report_type, r.status, r.file_size, r.created_at, d.name as dataset_name
+      `SELECT r.id, r.name, r.dataset_id, r.report_type, r.status, r.file_size, r.created_at,
+              r.is_public, r.share_token, r.brand_name, r.language,
+              d.name as dataset_name
        FROM reports r
        LEFT JOIN datasets d ON d.id = r.dataset_id
        WHERE r.user_id = $1 ORDER BY r.created_at DESC`,
@@ -18,6 +30,10 @@ async function getReports(req, res, next) {
         id: r.id, name: r.name, datasetId: r.dataset_id, datasetName: r.dataset_name,
         type: r.report_type, status: r.status,
         size: r.file_size ? formatSize(r.file_size) : null, createdAt: r.created_at,
+        isPublic: Boolean(r.is_public),
+        shareToken: r.is_public ? r.share_token : null,
+        brandName: r.brand_name || null,
+        language: r.language || 'en',
       })),
     });
   } catch (err) { next(err); }
@@ -25,9 +41,13 @@ async function getReports(req, res, next) {
 
 async function generateReport(req, res, next) {
   try {
-    const { datasetId, reportType, name } = req.body;
+    const { datasetId, reportType, name, language = 'en', brandName = null, brandLogo = null } = req.body;
     if (!datasetId || !reportType) return res.status(400).json({ error: 'datasetId and reportType are required' });
     if (!REPORT_TYPES.has(reportType)) return res.status(400).json({ error: 'Unsupported report type' });
+
+    const safeLang = language === 'ar' ? 'ar' : 'en';
+    const safeBrandName = brandName ? String(brandName).trim().slice(0, 120) : null;
+    const safeBrandLogo = sanitizeBrandLogo(brandLogo);
 
     const dsResult = await query(
       `SELECT * FROM datasets WHERE id = $1
@@ -53,16 +73,31 @@ async function generateReport(req, res, next) {
 
     const reportName = name || `${dsResult.rows[0].name} - ${reportType} Report`;
     const result = await query(
-      `INSERT INTO reports (user_id, dataset_id, name, report_type, status)
-       VALUES ($1, $2, $3, $4, 'generating') RETURNING id, name, report_type, status, created_at`,
-      [req.user.id, datasetId, reportName, reportType]
+      `INSERT INTO reports (user_id, dataset_id, name, report_type, status, language, brand_name, brand_logo)
+       VALUES ($1, $2, $3, $4, 'generating', $5, $6, $7)
+       RETURNING id, name, report_type, status, created_at, language, brand_name`,
+      [req.user.id, datasetId, reportName, reportType, safeLang, safeBrandName, safeBrandLogo]
     );
 
     const report = result.rows[0];
     generateReportAsync(report.id, datasetId, reportType, req.user.id).catch(err => {
       console.error('Report generation failed:', err.message);
     });
-    res.status(201).json({ report });
+    res.status(201).json({
+      report: {
+        id: report.id,
+        name: report.name,
+        datasetId,
+        datasetName: dsResult.rows[0].name,
+        type: report.report_type,
+        status: report.status,
+        createdAt: report.created_at,
+        language: report.language,
+        brandName: report.brand_name,
+        isPublic: false,
+        shareToken: null,
+      },
+    });
   } catch (err) { next(err); }
 }
 
@@ -74,18 +109,20 @@ async function generateReportAsync(reportId, datasetId, reportType, userId) {
     );
     if (reportResult.rows.length === 0) throw new Error('Report record not found');
     const report = reportResult.rows[0];
-    const [summaryRes, qualityRes, vizRes, insightsRes] = await Promise.all([
+    const [summaryRes, qualityRes, vizRes, insightsRes, customChartsRes] = await Promise.all([
       query(`SELECT result_data FROM analysis_results WHERE dataset_id = $1 AND result_type = 'summary' ORDER BY created_at DESC LIMIT 1`, [datasetId]),
       query(`SELECT result_data FROM analysis_results WHERE dataset_id = $1 AND result_type = 'quality' ORDER BY created_at DESC LIMIT 1`, [datasetId]),
       query(`SELECT result_data FROM analysis_results WHERE dataset_id = $1 AND result_type = 'visualization' ORDER BY created_at DESC LIMIT 1`, [datasetId]),
       query(`SELECT result_data FROM analysis_results WHERE dataset_id = $1 AND result_type = 'insights' ORDER BY created_at DESC LIMIT 1`, [datasetId]),
+      query(`SELECT result_data FROM analysis_results WHERE dataset_id = $1 AND result_type = 'custom_charts' ORDER BY created_at DESC LIMIT 1`, [datasetId]),
     ]);
     const html = buildHtmlReport(
       report,
       summaryRes.rows[0]?.result_data || {},
       qualityRes.rows[0]?.result_data || {},
       vizRes.rows[0]?.result_data || {},
-      insightsRes.rows[0]?.result_data || {}
+      insightsRes.rows[0]?.result_data || {},
+      customChartsRes.rows[0]?.result_data?.charts || []
     );
     const storageKey = createObjectKey(userId, `${report.name}.html`, 'reports');
     const stored = await putBuffer(Buffer.from(html, 'utf8'), storageKey);
@@ -136,7 +173,7 @@ async function downloadReport(req, res, next) {
   } catch (err) { next(err); }
 }
 
-function buildHtmlReport(report, summary, quality, viz, insights) {
+function buildHtmlReport(report, summary, quality, viz, insights, customCharts = []) {
   const escapeHtml = (value) => String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -145,7 +182,11 @@ function buildHtmlReport(report, summary, quality, viz, insights) {
     .replace(/'/g, '&#39;');
   const safeClass = (value, fallback = '') => /^[a-z0-9_-]+$/i.test(String(value || '')) ? String(value) : fallback;
   const safeColor = (value, fallback = '#6366f1') => /^#[0-9a-f]{3,8}$/i.test(String(value || '')) ? String(value) : fallback;
-  const now      = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+  const isAr     = report.language === 'ar';
+  const t        = (en, ar) => (isAr ? ar : en);
+  const brand    = report.brand_name || 'Universal Dataset Analyzer';
+  const brandLogo = sanitizeBrandLogo(report.brand_logo);
+  const now      = new Date().toLocaleDateString(isAr ? 'ar-EG' : 'en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const columns  = summary.columns || [];
   const issues   = quality.issues  || [];
   const charts   = viz.charts      || [];
@@ -371,20 +412,61 @@ function buildHtmlReport(report, summary, quality, viz, insights) {
        </div>`
     : '';
 
+  // Custom saved charts section
+  const customChartCards = (customCharts || []).map((c, idx) => {
+    let svg = '';
+    if (c.type === 'bar' || c.type === 'pie') {
+      svg = buildBarChart(c.data || [], c.xKey, c.yKey);
+    } else if (c.type === 'scatter') {
+      svg = buildScatter(c.data || []);
+    } else if (c.type === 'line') {
+      const data = (c.data || []).map(row => ({ date: row[c.xKey], records: Number(row[c.yKey]) || 0 }));
+      if (data.length > 1) {
+        const W = 480, H = 180, pad = { top: 10, right: 10, bottom: 40, left: 45 };
+        const vals = data.map(d => d.records);
+        const maxV = Math.max(...vals) || 1;
+        const pts  = data.map((d, i) => {
+          const x = pad.left + (i / (data.length - 1)) * (W - pad.left - pad.right);
+          const y = H - pad.bottom - (vals[i] / maxV) * (H - pad.top - pad.bottom);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(' ');
+        svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" style="width:100%;max-width:${W}px">
+          <line x1="${pad.left}" y1="${pad.top}" x2="${pad.left}" y2="${H-pad.bottom}" stroke="#cbd5e1"/>
+          <line x1="${pad.left}" y1="${H-pad.bottom}" x2="${W-pad.right}" y2="${H-pad.bottom}" stroke="#cbd5e1"/>
+          <polyline points="${pts}" fill="none" stroke="#6366f1" stroke-width="2.5"/>
+        </svg>`;
+      }
+    }
+    return svg ? `<div class="chart-card"><h4>${escapeHtml(c.title || `Custom Chart ${idx + 1}`)}</h4>${svg}</div>` : '';
+  }).filter(Boolean);
+
+  const customSection = customChartCards.length > 0
+    ? `<div class="section">
+        <h2>${t('Custom Charts', 'الرسوم البيانية المخصصة')}</h2>
+        <div class="charts-grid">${customChartCards.join('')}</div>
+       </div>`
+    : '';
+
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${isAr ? 'ar' : 'en'}" dir="${isAr ? 'rtl' : 'ltr'}">
 <head>
 <meta charset="UTF-8"/>
 <title>${escapeHtml(report.name)}</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;color:#1e293b;padding:32px}
+body{font-family:${isAr ? "'Cairo','Tajawal','Segoe UI',Tahoma,sans-serif" : "-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif"};background:#f8fafc;color:#1e293b;padding:32px}
 .container{max-width:960px;margin:0 auto}
+.toolbar{display:flex;justify-content:flex-end;gap:10px;margin-bottom:16px}
+.print-btn{background:#6366f1;color:#fff;border:none;border-radius:10px;padding:9px 18px;font-size:13px;font-weight:600;cursor:pointer}
+.print-btn:hover{background:#4f46e5}
+@media print{body{background:#fff;padding:0}.toolbar{display:none}.section,.chart-card,.insight-card{break-inside:avoid;box-shadow:none;border:1px solid #e2e8f0}}
 
 /* Header */
 .header{background:linear-gradient(135deg,#6366f1,#0ea5e9);color:#fff;border-radius:16px;padding:36px;margin-bottom:28px}
+.brand-row{display:flex;align-items:center;gap:14px;margin-bottom:12px}
+.brand-logo{height:44px;max-width:140px;object-fit:contain;background:rgba(255,255,255,.95);padding:5px 10px;border-radius:10px}
 .header h1{font-size:26px;font-weight:800;margin-bottom:6px}
-.header p{opacity:.85;font-size:14px}
+.header p{opacity:.88;font-size:14px}
 .meta{display:flex;gap:12px;margin-top:18px;flex-wrap:wrap}
 .meta span{background:rgba(255,255,255,.2);border-radius:8px;padding:5px 14px;font-size:12px;font-weight:500}
 
@@ -402,7 +484,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 
 /* Table */
 table{width:100%;border-collapse:collapse;font-size:12px}
-th{background:#f1f5f9;padding:9px 12px;text-align:left;font-weight:600;color:#475569;white-space:nowrap}
+th{background:#f1f5f9;padding:9px 12px;text-align:${isAr ? 'right' : 'left'};font-weight:600;color:#475569;white-space:nowrap}
 td{padding:9px 12px;border-bottom:1px solid #f1f5f9}
 tr:hover td{background:#fafafa}
 .warn{color:#ef4444;font-weight:600}
@@ -416,9 +498,9 @@ tr:hover td{background:#fafafa}
 
 /* Issues */
 .issue{padding:10px 14px;border-radius:8px;margin-bottom:8px;font-size:13px;display:flex;align-items:flex-start;gap:10px}
-.issue.high{background:#fef2f2;color:#991b1b;border-left:4px solid #ef4444}
-.issue.medium{background:#fffbeb;color:#92400e;border-left:4px solid #f59e0b}
-.issue.low{background:#f0fdf4;color:#166534;border-left:4px solid #10b981}
+.issue.high{background:#fef2f2;color:#991b1b;border-${isAr ? 'right' : 'left'}:4px solid #ef4444}
+.issue.medium{background:#fffbeb;color:#92400e;border-${isAr ? 'right' : 'left'}:4px solid #f59e0b}
+.issue.low{background:#f0fdf4;color:#166534;border-${isAr ? 'right' : 'left'}:4px solid #10b981}
 .sev{font-weight:700;white-space:nowrap;font-size:11px}
 .empty{color:#94a3b8;font-size:13px;padding:8px 0}
 
@@ -438,16 +520,16 @@ tr:hover td{background:#fafafa}
 
 /* Pie bars */
 .pie-row{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12px}
-.pie-label{min-width:120px;color:#475569;font-weight:500;truncate:ellipsis}
+.pie-label{min-width:120px;color:#475569;font-weight:500}
 .pie-bar-wrap{flex:1;background:#e2e8f0;border-radius:4px;height:14px;overflow:hidden}
 .pie-bar{height:100%;border-radius:4px;transition:width .3s}
-.pie-pct{min-width:40px;text-align:right;color:#64748b;font-weight:600}
+.pie-pct{min-width:40px;text-align:${isAr ? 'left' : 'right'};color:#64748b;font-weight:600}
 
 /* AI Insights */
 .insight-box{border-radius:12px;padding:18px;margin-bottom:16px}
-.insight-box.exec{background:#eff6ff;border-left:4px solid #6366f1}
+.insight-box.exec{background:#eff6ff;border-${isAr ? 'right' : 'left'}:4px solid #6366f1}
 .insight-box h4{font-size:13px;font-weight:700;margin-bottom:8px;color:#6366f1}
-.insight-box p{font-size:13px;color:#334155;line-height:1.6}
+.insight-box p{font-size:13px;color:#334155;line-height:1.7}
 
 .findings-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-bottom:4px}
 .insight-card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:16px}
@@ -478,48 +560,97 @@ tr:hover td{background:#fafafa}
 </head>
 <body>
 <div class="container">
+  <div class="toolbar">
+    <button class="print-btn" onclick="window.print()">🖨️ ${t('Print / Save as PDF', 'طباعة / حفظ كـ PDF')}</button>
+  </div>
 
   <div class="header">
+    ${brandLogo ? `<div class="brand-row"><img src="${escapeHtml(brandLogo)}" alt="${escapeHtml(brand)}" class="brand-logo"/></div>` : ''}
     <h1>${escapeHtml(report.name)}</h1>
-    <p>Universal Dataset Analyzer &mdash; ${escapeHtml(report.report_type.charAt(0).toUpperCase() + report.report_type.slice(1))} Report</p>
+    <p>${escapeHtml(brand)} &mdash; ${escapeHtml(report.report_type.charAt(0).toUpperCase() + report.report_type.slice(1))} ${t('Report', 'تقرير')}</p>
     <div class="meta">
       <span>📁 ${escapeHtml(report.dataset_name || 'Dataset')}</span>
       <span>📅 ${now}</span>
-      <span>📊 ${(summary.rowCount || 0).toLocaleString()} rows &times; ${summary.columnCount || 0} columns</span>
+      <span>📊 ${(summary.rowCount || 0).toLocaleString()} ${t('rows', 'صف')} &times; ${summary.columnCount || 0} ${t('columns', 'عمود')}</span>
       <span>📄 ${escapeHtml(summary.format?.toUpperCase() || 'CSV')}</span>
     </div>
   </div>
 
   <div class="section">
-    <h2>Overview</h2>
+    <h2>${t('Overview', 'نظرة عامة')}</h2>
     <div class="stats-grid">
-      <div class="stat"><div class="value">${(summary.rowCount || 0).toLocaleString()}</div><div class="label">Total Rows</div></div>
-      <div class="stat"><div class="value">${summary.columnCount || 0}</div><div class="label">Columns</div></div>
-      <div class="stat"><div class="value">${quality.totalMissing || 0}</div><div class="label">Missing Values</div></div>
-      <div class="stat"><div class="value">${quality.totalDuplicates || 0}</div><div class="label">Duplicates</div></div>
-      <div class="stat"><div class="value">${quality.totalOutliers || 0}</div><div class="label">Outliers</div></div>
-      <div class="stat"><div class="health-score" style="color:${scoreColor}">${score}%</div><div class="label">Health Score</div></div>
+      <div class="stat"><div class="value">${(summary.rowCount || 0).toLocaleString()}</div><div class="label">${t('Total Rows', 'إجمالي الصفوف')}</div></div>
+      <div class="stat"><div class="value">${summary.columnCount || 0}</div><div class="label">${t('Columns', 'الأعمدة')}</div></div>
+      <div class="stat"><div class="value">${quality.totalMissing || 0}</div><div class="label">${t('Missing Values', 'القيم المفقودة')}</div></div>
+      <div class="stat"><div class="value">${quality.totalDuplicates || 0}</div><div class="label">${t('Duplicates', 'التكرارات')}</div></div>
+      <div class="stat"><div class="value">${quality.totalOutliers || 0}</div><div class="label">${t('Outliers', 'القيم الشاذة')}</div></div>
+      <div class="stat"><div class="health-score" style="color:${scoreColor}">${score}%</div><div class="label">${t('Health Score', 'درجة الصحة')}</div></div>
     </div>
   </div>
 
   <div class="section">
-    <h2>Column Details</h2>
+    <h2>${t('Column Details', 'تفاصيل الأعمدة')}</h2>
     ${columnsTable}
   </div>
 
   <div class="section">
-    <h2>Quality Issues</h2>
+    <h2>${t('Quality Issues', 'مشكلات الجودة')}</h2>
     ${issuesList}
   </div>
+
+  ${customSection}
 
   ${vizSection}
 
   ${insightsSection}
 
-  <div class="footer">Generated by Universal Dataset Analyzer &middot; ${now}</div>
+  <div class="footer">${t('Generated by', 'تم الإنشاء بواسطة')} ${escapeHtml(brand)} &middot; ${now}</div>
 </div>
 </body>
 </html>`;
+}
+
+async function toggleShareReport(req, res, next) {
+  try {
+    const result = await query(
+      `SELECT id, status, is_public, share_token FROM reports WHERE id = $1 AND user_id = $2`,
+      [req.params.id, req.user.id]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Report not found' });
+    const r = result.rows[0];
+    if (r.status !== 'ready') return res.status(400).json({ error: 'Report must be ready before sharing' });
+
+    const nextPublic = typeof req.body?.isPublic === 'boolean' ? req.body.isPublic : !r.is_public;
+    const shareToken = r.share_token || crypto.randomBytes(18).toString('hex');
+
+    await query(
+      `UPDATE reports SET is_public = $1, share_token = $2 WHERE id = $3`,
+      [nextPublic, shareToken, r.id]
+    );
+    res.json({ isPublic: nextPublic, shareToken: nextPublic ? shareToken : null });
+  } catch (err) { next(err); }
+}
+
+async function viewPublicReport(req, res, next) {
+  try {
+    const token = String(req.params.token || '').trim();
+    if (!/^[a-f0-9]{16,64}$/i.test(token)) {
+      return res.status(404).send('Report not found');
+    }
+    const result = await query(
+      `SELECT id, name, status, storage_key FROM reports WHERE share_token = $1 AND is_public = true LIMIT 1`,
+      [token]
+    );
+    if (result.rows.length === 0) return res.status(404).send('Shared report not found or sharing was disabled.');
+    const report = result.rows[0];
+    if (report.status !== 'ready' || !report.storage_key || !(await exists(report.storage_key))) {
+      return res.status(404).send('Report artifact unavailable.');
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; script-src 'unsafe-inline';");
+    res.send(await readBuffer(report.storage_key));
+  } catch (err) { next(err); }
 }
 
 async function deleteReport(req, res, next) {
@@ -540,4 +671,4 @@ function formatSize(bytes) {
   return `${bytes} B`;
 }
 
-module.exports = { getReports, generateReport, downloadReport, deleteReport };
+module.exports = { getReports, generateReport, downloadReport, toggleShareReport, viewPublicReport, deleteReport };

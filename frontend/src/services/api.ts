@@ -196,6 +196,12 @@ export const datasetsApi = {
   upload: (file: File, onProgress?: (pct: number) => void) =>
     uploadFile('/datasets/upload', file, onProgress) as Promise<{ dataset: Dataset }>,
 
+  importUrl: (url: string, name?: string) =>
+    request<{ dataset: Dataset }>('/datasets/import-url', { method: 'POST', body: { url, name } }),
+
+  sync: (id: string) =>
+    request<{ message: string; dataset: Dataset }>(`/datasets/${id}/sync`, { method: 'POST', timeoutMs: 90000 }),
+
   delete: (id: string) => request(`/datasets/${id}`, { method: 'DELETE' }),
 
   getSummary: (id: string) => request<SummaryData>(`/datasets/${id}/summary`),
@@ -207,14 +213,50 @@ export const datasetsApi = {
   downloadClean: (id: string) => downloadFile(`/datasets/${id}/download-clean`, 'cleaned_dataset.csv'),
 };
 
+// ─── Analytics (Custom Charts, Comparison, Forecasting) ───────────────────────
+
+export const analyticsApi = {
+  getCustomCharts: (datasetId: string) =>
+    request<{ charts: CustomChart[] }>(`/datasets/${datasetId}/custom-charts`),
+
+  buildCustomChart: (datasetId: string, payload: CustomChartRequest) =>
+    request<{ chart: CustomChart; rows: Record<string, unknown>[]; matchedRows: number; totalRows: number }>(
+      `/datasets/${datasetId}/custom-chart`,
+      { method: 'POST', body: payload, timeoutMs: 70000 }
+    ),
+
+  deleteCustomChart: (datasetId: string, chartId: string) =>
+    request<{ charts: CustomChart[] }>(`/datasets/${datasetId}/custom-charts/${chartId}`, { method: 'DELETE' }),
+
+  compare: (datasetAId: string, datasetBId: string, language: 'en' | 'ar' = 'en') =>
+    request<ComparisonResult>('/datasets/compare', {
+      method: 'POST',
+      body: { datasetAId, datasetBId, language },
+      timeoutMs: 90000,
+    }),
+
+  forecast: (datasetId: string, payload: ForecastRequest) =>
+    request<ForecastResult>(`/datasets/${datasetId}/forecast`, {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 75000,
+    }),
+};
+
 // ─── Cleaning ─────────────────────────────────────────────────────────────────
 
 export const cleaningApi = {
+  recommend: (id: string) =>
+    request<{ operations: CleanOperations; reasons: { en: string; ar: string }[]; currentHealthScore: number }>(`/datasets/${id}/clean/recommend`),
+
   preview: (id: string, operations: CleanOperations) =>
-    request<CleanResult>(`/datasets/${id}/clean/preview`, { method: 'POST', body: { operations } }),
+    request<CleanResult>(`/datasets/${id}/clean/preview`, { method: 'POST', body: { operations }, timeoutMs: 90000 }),
 
   apply: (id: string, operations: CleanOperations) =>
-    request<CleanResult>(`/datasets/${id}/clean/apply`, { method: 'POST', body: { operations } }),
+    request<CleanResult>(`/datasets/${id}/clean/apply`, { method: 'POST', body: { operations }, timeoutMs: 90000 }),
+
+  promote: (id: string) =>
+    request<{ message: string; dataset: Dataset; healthScore: number }>(`/datasets/${id}/clean/promote`, { method: 'POST', timeoutMs: 90000 }),
 };
 
 // ─── Chat ─────────────────────────────────────────────────────────────────────
@@ -229,7 +271,7 @@ export const chatApi = {
 
   sendMessage: (sessionId: string, message: string) =>
     request<{ message: Message }>(`/chat/sessions/${sessionId}/messages`, {
-      method: 'POST', body: { message }, timeoutMs: 60000,
+      method: 'POST', body: { message }, timeoutMs: 90000,
     }),
 
   deleteSession: (id: string) => request(`/chat/sessions/${id}`, { method: 'DELETE' }),
@@ -249,8 +291,41 @@ export const insightsApi = {
 export const reportsApi = {
   list: () => request<{ reports: Report[] }>('/reports'),
 
-  generate: (datasetId: string, reportType: string, name?: string) =>
-    request<{ report: Report }>('/reports', { method: 'POST', body: { datasetId, reportType, name } }),
+  generate: (
+    datasetId: string,
+    reportType: string,
+    name?: string,
+    options?: { language?: 'en' | 'ar'; brandName?: string; brandLogo?: string }
+  ) =>
+    request<{ report: Report }>('/reports', {
+      method: 'POST',
+      body: { datasetId, reportType, name, ...options },
+    }),
+
+  toggleShare: (id: string, isPublic?: boolean) =>
+    request<{ isPublic: boolean; shareToken: string | null }>(`/reports/${id}/share`, {
+      method: 'POST',
+      body: isPublic === undefined ? {} : { isPublic },
+    }),
+
+  getPublicUrl: (token: string) => `${BASE_URL}/reports/public/${token}`,
+
+  openForPrint: async (id: string) => {
+    const token = getToken();
+    const res = await fetch(`${BASE_URL}/reports/${id}/download`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
+    if (!res.ok) throw new Error(`Failed to open report: ${res.status}`);
+    const html = await res.text();
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const win = window.open(url, '_blank');
+    if (win) {
+      win.addEventListener('load', () => {
+        setTimeout(() => win.print(), 400);
+      });
+    }
+  },
 
   download: (id: string) => downloadFile(`/reports/${id}/download`, 'report.html'),
 
@@ -334,6 +409,8 @@ export interface Dataset {
   healthScore: number;
   format: string;
   isDemo?: boolean;
+  sourceUrl?: string | null;
+  lastSyncedAt?: string | null;
   source?: 'own' | 'shared';
   sharedByName?: string;
   sharedByEmail?: string;
@@ -417,14 +494,103 @@ export interface CleanResult {
   colsBefore: number;
   colsAfter: number;
   rowsRemoved: number;
+  healthScoreBefore?: number;
+  healthScoreAfter?: number;
   preview: Record<string, unknown>[];
   cleanedFilePath?: string;
+  previewMode?: boolean;
+}
+
+export interface InlineChartSpec {
+  type: 'bar' | 'line' | 'pie' | 'scatter';
+  title: string;
+  xKey: string;
+  yKey: string;
+  xLabel?: string;
+  yLabel?: string;
+  data: Record<string, unknown>[];
+}
+
+export interface CustomChart extends InlineChartSpec {
+  id: string;
+  matchedRows?: number;
+  totalRows?: number;
+  createdAt?: string;
+}
+
+export interface CustomChartRequest {
+  chartType: 'bar' | 'line' | 'pie' | 'scatter';
+  xColumn: string;
+  yColumn?: string;
+  agg?: 'sum' | 'mean' | 'median' | 'min' | 'max' | 'count' | 'nunique';
+  dateGranularity?: 'day' | 'month' | 'year' | null;
+  filterColumn?: string;
+  filterOp?: string;
+  filterValue?: string;
+  limit?: number;
+  title?: string;
+  save?: boolean;
+}
+
+export interface ComparisonResult {
+  datasetA: { name: string; rows: number; columns: number; healthScore: number; missingTotal: number; duplicates: number };
+  datasetB: { name: string; rows: number; columns: number; healthScore: number; missingTotal: number; duplicates: number };
+  overview: { rowsDiff: number; rowsPctChange: number | null; colsDiff: number; healthDiff: number };
+  schema: { commonColumns: string[]; addedColumns: string[]; removedColumns: string[]; typeChanges: { column: string; typeA: string; typeB: string }[] };
+  numericDiffs: {
+    column: string;
+    meanA: number | null; meanB: number | null; meanPctChange: number | null;
+    sumA: number | null; sumB: number | null; sumPctChange: number | null;
+    medianA: number | null; medianB: number | null;
+    missingPctA: number; missingPctB: number;
+  }[];
+  categoryShifts: {
+    column: string;
+    uniqueA: number; uniqueB: number;
+    items: { category: string; countA: number; countB: number; delta: number; pctChange: number | null }[];
+  }[];
+  aiSummary?: string | null;
+}
+
+export interface ForecastRequest {
+  dateColumn: string;
+  valueColumn: string;
+  periods?: number;
+  agg?: 'sum' | 'mean' | 'median' | 'count';
+  freq?: 'auto' | 'D' | 'W' | 'M';
+}
+
+export interface ForecastResult {
+  dateColumn: string;
+  valueColumn: string;
+  frequency: string;
+  aggregation: string;
+  periods: number;
+  historicalCount: number;
+  metrics: {
+    trendDirection: 'up' | 'down' | 'stable';
+    growthPct: number;
+    r2Score: number;
+    avgHistorical: number;
+    avgForecast: number;
+    projectedTotal: number;
+  };
+  series: { date: string; actual: number | null; predicted: number | null; lower: number | null; upper: number | null }[];
+}
+
+export interface MessageMetadata {
+  computed?: boolean;
+  matchedRows?: number;
+  totalRows?: number;
+  chart?: InlineChartSpec | null;
+  table?: Record<string, unknown>[];
 }
 
 export interface Message {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  metadata?: MessageMetadata | null;
   timestamp: string;
 }
 
@@ -466,6 +632,10 @@ export interface Report {
   type: string;
   status: string;
   size?: string;
+  isPublic?: boolean;
+  shareToken?: string | null;
+  brandName?: string | null;
+  language?: 'en' | 'ar';
   createdAt: string;
 }
 

@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { RefreshCw, Database, BarChart3 } from 'lucide-react';
+import { RefreshCw, Database, BarChart3, Plus, Trash2, BookmarkPlus, SlidersHorizontal } from 'lucide-react';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   ScatterChart, Scatter, Cell, LineChart, Line, PieChart, Pie, Legend,
   ComposedChart,
 } from 'recharts';
 import { Card } from '../components/ui';
-import { datasetsApi, type VizData } from '../services/api';
+import { DynamicChart } from '../components/charts/DynamicChart';
+import { analyticsApi, datasetsApi, type VizData, type Column, type CustomChart } from '../services/api';
 import { useStore } from '../store';
 
 const COLORS = ['#0ea5e9','#d946ef','#10b981','#f59e0b','#6366f1','#ec4899','#14b8a6','#f97316','#8b5cf6','#06b6d4'];
@@ -39,13 +40,81 @@ const StatBadge = ({ label, value }: { label: string; value: number }) => (
 );
 
 export const VisualizePage: React.FC = () => {
-  const { selectedDataset } = useStore();
+  const { selectedDataset, language } = useStore();
   const [viz, setViz] = useState<VizData | null>(null);
+  const [columns, setColumns] = useState<Column[]>([]);
+  const [savedCharts, setSavedCharts] = useState<CustomChart[]>([]);
+  const [showBuilder, setShowBuilder] = useState(false);
+  const [chartType, setChartType] = useState<'bar' | 'line' | 'pie' | 'scatter'>('bar');
+  const [xColumn, setXColumn] = useState('');
+  const [yColumn, setYColumn] = useState('');
+  const [agg, setAgg] = useState<'sum' | 'mean' | 'median' | 'min' | 'max' | 'count'>('sum');
+  const [filterColumn, setFilterColumn] = useState('');
+  const [filterOp, setFilterOp] = useState('eq');
+  const [filterValue, setFilterValue] = useState('');
+  const [customTitle, setCustomTitle] = useState('');
+  const [buildingChart, setBuildingChart] = useState(false);
+  const [builderError, setBuilderError] = useState('');
+  const [previewChart, setPreviewChart] = useState<CustomChart | null>(null);
   const [loading, setLoading] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => { if (selectedDataset) load(); }, [selectedDataset?.id]);
+  useEffect(() => {
+    if (!selectedDataset) return;
+    load();
+    datasetsApi.getSummary(selectedDataset.id)
+      .then(s => {
+        if (s?.columns) {
+          setColumns(s.columns);
+          const firstCat = s.columns.find(c => c.type === 'categorical' || c.type === 'datetime' || c.type === 'text') || s.columns[0];
+          const firstNum = s.columns.find(c => c.type === 'numeric');
+          if (firstCat) setXColumn(firstCat.name);
+          if (firstNum) setYColumn(firstNum.name);
+        }
+      })
+      .catch(() => {});
+    analyticsApi.getCustomCharts(selectedDataset.id)
+      .then(res => setSavedCharts(res.charts || []))
+      .catch(() => {});
+  }, [selectedDataset?.id]);
+
+  async function generateCustom(save = false) {
+    if (!selectedDataset || !xColumn) return;
+    setBuildingChart(true);
+    setBuilderError('');
+    try {
+      const res = await analyticsApi.buildCustomChart(selectedDataset.id, {
+        chartType,
+        xColumn,
+        yColumn: agg === 'count' && chartType !== 'scatter' ? undefined : yColumn,
+        agg,
+        filterColumn: filterColumn || undefined,
+        filterOp,
+        filterValue: filterValue || undefined,
+        title: customTitle.trim() || undefined,
+        save,
+      });
+      setPreviewChart(res.chart);
+      if (save) {
+        setSavedCharts(prev => [res.chart, ...prev.filter(c => c.id !== res.chart.id)]);
+      }
+    } catch (err: unknown) {
+      setBuilderError(err instanceof Error ? err.message : 'Failed to build chart');
+    } finally {
+      setBuildingChart(false);
+    }
+  }
+
+  async function removeSavedChart(chartId: string) {
+    if (!selectedDataset) return;
+    try {
+      const res = await analyticsApi.deleteCustomChart(selectedDataset.id, chartId);
+      setSavedCharts(res.charts || []);
+    } catch (err) {
+      console.error(err);
+    }
+  }
 
   async function load() {
     if (!selectedDataset) return;
@@ -306,22 +375,152 @@ export const VisualizePage: React.FC = () => {
     <div className="space-y-6">
 
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-display font-bold">Visualizations</h1>
           <p className="text-surface-500 text-sm mt-1">
-            {selectedDataset.name} — {viz.charts.length} charts generated
+            {selectedDataset.name} — {viz.charts.length + savedCharts.length} charts generated
           </p>
         </div>
-        <button
-          onClick={load}
-          disabled={loading}
-          className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg border border-surface-200 dark:border-surface-700 hover:bg-surface-100 dark:hover:bg-surface-800 transition-colors disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowBuilder(!showBuilder)}
+            className="btn-primary flex items-center gap-2 text-sm px-3.5 py-1.5"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            Custom Chart Builder
+          </button>
+          <button
+            onClick={load}
+            disabled={loading}
+            className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg border border-surface-200 dark:border-surface-700 hover:bg-surface-100 dark:hover:bg-surface-800 transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {/* Custom Chart Builder */}
+      {showBuilder && (
+        <Card className="p-5 border border-brand-200 dark:border-brand-800 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="font-semibold text-sm flex items-center gap-2">
+                <Plus className="w-4 h-4 text-brand-500" />
+                {language === 'ar' ? 'منشئ الرسوم البيانية المخصص (يحسب على كامل البيانات)' : 'Custom Chart Builder (Computed on Full Dataset)'}
+              </h2>
+              <p className="text-xs text-surface-400 mt-0.5">
+                {language === 'ar' ? 'اختر الأعمدة ونوع الرسم والتجميع، واحفظ الرسم ليظهر داخل التقارير' : 'Pick X/Y columns, aggregation, and optional filter — save directly into your Reports'}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'نوع الرسم' : 'Chart Type'}</label>
+              <select value={chartType} onChange={e => setChartType(e.target.value as 'bar' | 'line' | 'pie' | 'scatter')} className="input w-full text-xs py-2">
+                <option value="bar">Bar Chart</option>
+                <option value="line">Line Chart</option>
+                <option value="pie">Pie / Donut</option>
+                <option value="scatter">Scatter Plot</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'المحور X (التصنيف/التاريخ)' : 'X Axis (Category / Date)'}</label>
+              <select value={xColumn} onChange={e => setXColumn(e.target.value)} className="input w-full text-xs py-2">
+                {columns.map(c => <option key={c.name} value={c.name}>{c.name} ({c.type})</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'المحور Y (القيمة)' : 'Y Axis (Metric)'}</label>
+              <select value={yColumn} onChange={e => setYColumn(e.target.value)} disabled={agg === 'count' && chartType !== 'scatter'} className="input w-full text-xs py-2 disabled:opacity-50">
+                <option value="">—</option>
+                {columns.filter(c => c.type === 'numeric').map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'التجميع' : 'Aggregation'}</label>
+              <select value={agg} onChange={e => setAgg(e.target.value as 'sum' | 'mean' | 'median' | 'min' | 'max' | 'count')} disabled={chartType === 'scatter'} className="input w-full text-xs py-2 disabled:opacity-50">
+                <option value="sum">Sum</option>
+                <option value="mean">Average (Mean)</option>
+                <option value="median">Median</option>
+                <option value="count">Row Count</option>
+                <option value="max">Max</option>
+                <option value="min">Min</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'تصفية عمود (اختياري)' : 'Filter Column (optional)'}</label>
+              <select value={filterColumn} onChange={e => setFilterColumn(e.target.value)} className="input w-full text-xs py-2">
+                <option value="">No filter</option>
+                {columns.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'الشرط' : 'Operator'}</label>
+              <select value={filterOp} onChange={e => setFilterOp(e.target.value)} disabled={!filterColumn} className="input w-full text-xs py-2 disabled:opacity-50">
+                <option value="eq">Equals (=)</option>
+                <option value="neq">Not Equals (!=)</option>
+                <option value="contains">Contains</option>
+                <option value="gt">Greater than (&gt;)</option>
+                <option value="lt">Less than (&lt;)</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'القيمة' : 'Filter Value'}</label>
+              <input value={filterValue} onChange={e => setFilterValue(e.target.value)} disabled={!filterColumn} placeholder="e.g. West or 100" className="input w-full text-xs py-2 disabled:opacity-50" />
+            </div>
+            <div>
+              <label className="text-xs text-surface-500 block mb-1">{language === 'ar' ? 'عنوان مخصص' : 'Chart Title (optional)'}</label>
+              <input value={customTitle} onChange={e => setCustomTitle(e.target.value)} placeholder="e.g. Revenue by Region" className="input w-full text-xs py-2" />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button onClick={() => generateCustom(false)} disabled={buildingChart || !xColumn} className="btn-primary text-xs px-4 py-2 flex items-center gap-1.5 disabled:opacity-50">
+              {buildingChart ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <BarChart3 className="w-3.5 h-3.5" />}
+              {language === 'ar' ? 'معاينة الرسم' : 'Preview Chart'}
+            </button>
+            <button onClick={() => generateCustom(true)} disabled={buildingChart || !xColumn} className="text-xs px-4 py-2 rounded-xl bg-emerald-500 text-white hover:bg-emerald-600 flex items-center gap-1.5 disabled:opacity-50">
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              {language === 'ar' ? 'حفظ في التقارير' : 'Save to Report'}
+            </button>
+          </div>
+
+          {builderError && <p className="text-xs text-red-500">{builderError}</p>}
+
+          {previewChart && (
+            <div className="pt-3 border-t border-surface-200 dark:border-surface-800">
+              <DynamicChart chart={previewChart} height={260} />
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* Saved Custom Charts */}
+      {savedCharts.length > 0 && (
+        <div className="space-y-3">
+          <h2 className="text-base font-semibold">Saved Custom Charts</h2>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {savedCharts.map(c => (
+              <Card key={c.id} className="p-5 relative group">
+                <button
+                  onClick={() => removeSavedChart(c.id)}
+                  title="Delete custom chart"
+                  className="absolute top-3 right-11 text-surface-400 hover:text-red-500 transition-colors p-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+                <DynamicChart chart={c} height={220} />
+              </Card>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Main charts grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

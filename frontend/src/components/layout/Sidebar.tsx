@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   LayoutDashboard, Upload, FileText, ShieldCheck, Wand2, BarChart3,
   Sparkles, MessageSquare, FileOutput, CreditCard, Users, Settings,
-  Database, ChevronLeft,
+  Database, ChevronLeft, GitCompare, TrendingUp,
 } from 'lucide-react';
 import { useStore } from '../../store';
 
@@ -18,6 +18,8 @@ const NAV_ITEMS = [
     { to: '/quality', icon: ShieldCheck, label: 'Data Quality' },
     { to: '/cleaning', icon: Wand2, label: 'Cleaning Wizard' },
     { to: '/visualize', icon: BarChart3, label: 'Visualizations' },
+    { to: '/compare', icon: GitCompare, label: 'Compare Datasets' },
+    { to: '/forecast', icon: TrendingUp, label: 'Forecasting' },
     { to: '/insights', icon: Sparkles, label: 'AI Insights' },
     { to: '/chat', icon: MessageSquare, label: 'Chat with Data' },
   ]},
@@ -31,14 +33,24 @@ const NAV_ITEMS = [
 
 const ARABIC_NAV_ITEMS = [
   { group: 'الرئيسية', items: [{ to: '/dashboard', label: 'لوحة التحكم' }, { to: '/upload', label: 'رفع البيانات' }] },
-  { group: 'التحليل', items: [{ to: '/summary', label: 'ملخص البيانات' }, { to: '/quality', label: 'جودة البيانات' }, { to: '/cleaning', label: 'تنظيف البيانات' }, { to: '/visualize', label: 'الرسوم البيانية' }, { to: '/insights', label: 'رؤى الذكاء الاصطناعي' }, { to: '/chat', label: 'محادثة مع البيانات' }] },
+  { group: 'التحليل', items: [
+    { to: '/summary', label: 'ملخص البيانات' },
+    { to: '/quality', label: 'جودة البيانات' },
+    { to: '/cleaning', label: 'تنظيف البيانات' },
+    { to: '/visualize', label: 'الرسوم البيانية' },
+    { to: '/compare', label: 'مقارنة الملفات' },
+    { to: '/forecast', label: 'التنبؤ المستقبلي' },
+    { to: '/insights', label: 'رؤى الذكاء الاصطناعي' },
+    { to: '/chat', label: 'محادثة مع البيانات' },
+  ] },
   { group: 'مساحة العمل', items: [{ to: '/reports', label: 'التقارير' }, { to: '/billing', label: 'الفوترة' }, { to: '/team', label: 'الفريق' }, { to: '/settings', label: 'الإعدادات' }] },
 ];
 
 export const Sidebar: React.FC = () => {
   const { sidebarCollapsed, toggleSidebar, language } = useStore();
   const location = useLocation();
-  const navItems = language === 'ar'
+  const isRtl = language === 'ar';
+  const navItems = isRtl
     ? NAV_ITEMS.map((group, groupIndex) => ({ ...group, group: ARABIC_NAV_ITEMS[groupIndex].group, items: group.items.map((item, itemIndex) => ({ ...item, label: ARABIC_NAV_ITEMS[groupIndex].items[itemIndex].label })) }))
     : NAV_ITEMS;
 
@@ -47,7 +59,9 @@ export const Sidebar: React.FC = () => {
       initial={false}
       animate={{ width: sidebarCollapsed ? 68 : 240 }}
       transition={{ duration: 0.25, ease: 'easeInOut' }}
-      className="fixed left-0 top-0 h-full z-30 bg-white dark:bg-surface-900 border-r border-surface-200 dark:border-surface-800 flex flex-col overflow-hidden"
+      className={`fixed top-0 h-full z-30 bg-white dark:bg-surface-900 flex flex-col overflow-hidden ${
+        isRtl ? 'right-0 border-l' : 'left-0 border-r'
+      } border-surface-200 dark:border-surface-800`}
     >
       {/* Logo */}
       <div className="flex items-center h-16 px-4 border-b border-surface-200 dark:border-surface-800 flex-shrink-0">
@@ -109,7 +123,7 @@ export const Sidebar: React.FC = () => {
         onClick={toggleSidebar}
         className="flex items-center justify-center h-10 border-t border-surface-200 dark:border-surface-800 text-surface-400 hover:text-surface-700 dark:hover:text-surface-300 transition-colors flex-shrink-0"
       >
-        <motion.div animate={{ rotate: sidebarCollapsed ? 180 : 0 }} transition={{ duration: 0.25 }}>
+        <motion.div animate={{ rotate: isRtl ? (sidebarCollapsed ? 0 : 180) : (sidebarCollapsed ? 180 : 0) }} transition={{ duration: 0.25 }}>
           <ChevronLeft className="w-4 h-4" />
         </motion.div>
       </button>

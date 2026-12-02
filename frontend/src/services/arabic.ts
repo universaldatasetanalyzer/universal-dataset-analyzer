@@ -58,6 +58,11 @@ const translations: Record<string, string> = {
   'Admin': 'مسؤول', 'Analyst': 'محلل', 'Viewer': 'مشاهد', 'Generate Report': 'إنشاء تقرير',
   'Generate and download dataset reports': 'إنشاء وتنزيل تقارير مجموعات البيانات', 'Profile': 'الملف الشخصي',
   'Log out': 'تسجيل الخروج', 'Notifications': 'الإشعارات', 'No notifications yet.': 'لا توجد إشعارات بعد.',
+  'Compare Datasets': 'مقارنة الملفات', 'Forecasting': 'التنبؤ المستقبلي',
+  'AI Auto-Clean': 'تنظيف ذكي بضغطة واحدة', 'Use Cleaned as Active Dataset': 'اعتماد النسخة النظيفة للتحليل',
+  'Custom Chart Builder': 'منشئ الرسوم البيانية المخصص', 'Saved Custom Charts': 'الرسوم المخصصة المحفوظة',
+  'Import from Google Sheets / URL': 'استيراد من Google Sheets أو رابط مباشر',
+  'Sync': 'مزامنة', 'Share Public Link': 'مشاركة رابط عام', 'Print / PDF': 'طباعة / PDF',
 };
 
 const reverseTranslations = Object.fromEntries(Object.entries(translations).map(([english, arabic]) => [arabic, english]));

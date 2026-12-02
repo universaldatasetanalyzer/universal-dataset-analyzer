@@ -8,7 +8,7 @@ const path = require('path');
 const routes = require('./routes');
 const { errorHandler, notFound } = require('./middleware/errors');
 const { paddleWebhook } = require('./controllers/billing');
-const { databaseInfo } = require('./db');
+const { databaseInfo, ensureExtendedSchema } = require('./db');
 const crypto = require('crypto');
 
 const app = express();
@@ -119,7 +119,10 @@ app.listen(PORT, () => {
   console.log(`🚀 Backend running on http://localhost:${PORT}`);
   console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`🗄️  Database: ${databaseInfo.host}:${databaseInfo.port}/${databaseInfo.database}`);
-  
+
+  // Ensure optional new columns exist in DB without blocking startup
+  ensureExtendedSchema().catch(err => console.warn('Schema init warning:', err.message));
+
   // Trigger non-blocking wake-up call in background
   wakePythonService();
 });

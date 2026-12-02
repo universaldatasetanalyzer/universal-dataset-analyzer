@@ -6,8 +6,9 @@ import { useStore } from '../store';
 import { authApi, notificationsApi } from '../services/api';
 
 export const AppLayout: React.FC = () => {
-  const { sidebarCollapsed, setAuthUser, setNotifications } = useStore();
+  const { sidebarCollapsed, language, setAuthUser, setNotifications } = useStore();
   const navigate = useNavigate();
+  const isRtl = language === 'ar';
 
   useEffect(() => {
     const token = localStorage.getItem('uda_token');
@@ -30,7 +31,7 @@ export const AppLayout: React.FC = () => {
       <TopNav />
       <main
         className="pt-16 min-h-screen transition-all duration-[250ms]"
-        style={{ marginLeft: sidebarCollapsed ? 68 : 240 }}
+        style={isRtl ? { marginRight: sidebarCollapsed ? 68 : 240 } : { marginLeft: sidebarCollapsed ? 68 : 240 }}
       >
         <div className="p-6 max-w-screen-2xl mx-auto animate-fade-in">
           <Outlet />

@@ -73,19 +73,29 @@ router.post('/auth/reset-password', rateLimits.passwordReset, auth.resetPassword
 
 // ── Datasets ──────────────────────────────────────────────────────────────────
 const datasets = require('../controllers/datasets');
+const analytics = require('../controllers/analytics');
 router.get('/datasets',                       authenticate, datasets.getDatasets);
 router.post('/datasets/upload',               authenticate, requirePaidPlan, rateLimits.uploads, requirePermission('upload'), checkUploadResources, upload.single('file'), datasets.uploadDataset);
+router.post('/datasets/import-url',           authenticate, requirePaidPlan, rateLimits.uploads, requirePermission('upload'), datasets.importFromUrl);
+router.post('/datasets/compare',              authenticate, analytics.compareDatasetsHandler);
 router.get('/datasets/:id',                   authenticate, datasets.getDataset);
+router.post('/datasets/:id/sync',             authenticate, requirePaidPlan, requirePermission('upload'), datasets.syncDataset);
 router.delete('/datasets/:id',                authenticate, requirePermission('delete'), datasets.deleteDataset);
 router.get('/datasets/:id/summary',           authenticate, datasets.getSummary);
 router.get('/datasets/:id/quality',           authenticate, datasets.getQuality);
 router.get('/datasets/:id/visualization',     authenticate, datasets.getVisualization);
+router.get('/datasets/:id/custom-charts',     authenticate, analytics.getCustomCharts);
+router.post('/datasets/:id/custom-chart',     authenticate, analytics.buildCustomChart);
+router.delete('/datasets/:id/custom-charts/:chartId', authenticate, analytics.deleteCustomChart);
+router.post('/datasets/:id/forecast',         authenticate, analytics.forecastDatasetHandler);
 router.get('/datasets/:id/download-clean',    authenticate, datasets.downloadClean);
 
 // ── Cleaning ──────────────────────────────────────────────────────────────────
 const cleaning = require('../controllers/cleaning');
+router.get('/datasets/:id/clean/recommend',   authenticate, requirePermission('clean'), cleaning.recommendClean);
 router.post('/datasets/:id/clean/preview',    authenticate, requirePermission('clean'), cleaning.previewClean);
 router.post('/datasets/:id/clean/apply',      authenticate, requirePermission('clean'), cleaning.applyClean);
+router.post('/datasets/:id/clean/promote',    authenticate, requirePermission('clean'), cleaning.promoteClean);
 
 // ── Chat ──────────────────────────────────────────────────────────────────────
 const chat = require('../controllers/chat');
@@ -108,8 +118,10 @@ router.patch('/notifications/read-all',      authenticate, notifications.markAll
 
 // ── Reports ───────────────────────────────────────────────────────────────────
 const reports = require('../controllers/reports');
+router.get('/reports/public/:token',            reports.viewPublicReport);
 router.get('/reports',                        authenticate, reports.getReports);
 router.post('/reports',                       authenticate, requirePaidPlan, rateLimits.reports, requirePermission('reports'), reports.generateReport);
+router.post('/reports/:id/share',             authenticate, requirePermission('reports'), reports.toggleShareReport);
 router.get('/reports/:id/download',           authenticate, reports.downloadReport);
 router.delete('/reports/:id',                 authenticate, requirePermission('delete'), reports.deleteReport);
 

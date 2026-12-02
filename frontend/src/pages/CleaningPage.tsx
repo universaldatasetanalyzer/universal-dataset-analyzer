@@ -1,15 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
-import { Wand2, Play, Eye, Download, CheckCircle2, RefreshCw, Database, AlertCircle, Loader2 } from 'lucide-react';
+import { Wand2, Play, Eye, Download, CheckCircle2, RefreshCw, Database, AlertCircle, Loader2, Sparkles, ArrowRight, Check } from 'lucide-react';
 import { Card, Badge } from '../components/ui';
 import { cleaningApi, datasetsApi, type Column, type CleanOperations, type CleanResult } from '../services/api';
 import { useStore } from '../store';
 
 export const CleaningPage: React.FC = () => {
-  const { selectedDataset } = useStore();
+  const { selectedDataset, setSelectedDataset, language } = useStore();
   const [columns, setColumns] = useState<Column[]>([]);
   const [applying, setApplying] = useState(false);
   const [previewing, setPreviewing] = useState(false);
+  const [recommending, setRecommending] = useState(false);
+  const [promoting, setPromoting] = useState(false);
+  const [promoteSuccess, setPromoteSuccess] = useState('');
+  const [autoReasons, setAutoReasons] = useState<{ en: string; ar: string }[]>([]);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<CleanResult | null>(null);
   const [error, setError] = useState('');
@@ -69,9 +73,43 @@ export const CleaningPage: React.FC = () => {
     }
   }
 
+  async function autoCleanRecommend() {
+    if (!selectedDataset) return;
+    setRecommending(true); setError(''); setPromoteSuccess('');
+    try {
+      const rec = await cleaningApi.recommend(selectedDataset.id);
+      setOps(rec.operations);
+      setAutoReasons(rec.reasons || []);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to generate auto-clean plan');
+    } finally {
+      setRecommending(false);
+    }
+  }
+
+  async function promoteCleaned() {
+    if (!selectedDataset) return;
+    setPromoting(true); setError(''); setPromoteSuccess('');
+    try {
+      const res = await cleaningApi.promote(selectedDataset.id);
+      setSelectedDataset(res.dataset);
+      setPromoteSuccess(
+        language === 'ar'
+          ? `تم اعتماد النسخة النظيفة بنجاح! درجة الصحة الجديدة: ${res.healthScore}%`
+          : `Cleaned version is now active across all views! New Health Score: ${res.healthScore}%`
+      );
+      const summary = await datasetsApi.getSummary(selectedDataset.id);
+      if (summary?.columns) setColumns(summary.columns);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to promote cleaned dataset');
+    } finally {
+      setPromoting(false);
+    }
+  }
+
   async function apply() {
     if (!selectedDataset || !hasOps) return;
-    setApplying(true); setError('');
+    setApplying(true); setError(''); setPromoteSuccess('');
     try {
       const r = await cleaningApi.apply(selectedDataset.id, ops);
       setResult(r);
@@ -103,12 +141,17 @@ export const CleaningPage: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-4xl">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-display font-bold flex items-center gap-2"><Wand2 className="w-6 h-6 text-brand-500" /> Data Cleaning</h1>
           <p className="text-surface-500 text-sm mt-1">{selectedDataset.name}</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button onClick={autoCleanRecommend} disabled={recommending}
+            className="flex items-center gap-2 text-sm px-4 py-2 rounded-xl bg-gradient-to-r from-brand-500 to-purple-600 text-white hover:opacity-95 disabled:opacity-50 shadow-sm">
+            {recommending ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+            AI Auto-Clean
+          </button>
           <button onClick={preview} disabled={!hasOps || previewing}
             className="flex items-center gap-2 text-sm px-4 py-2 rounded-xl border border-surface-200 dark:border-surface-700 hover:bg-surface-50 dark:hover:bg-surface-800 disabled:opacity-50">
             {previewing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Eye className="w-4 h-4" />}
@@ -120,13 +163,42 @@ export const CleaningPage: React.FC = () => {
             Apply
           </button>
           {result?.cleanedFilePath && (
-            <button onClick={() => datasetsApi.downloadClean(selectedDataset.id)}
-              className="flex items-center gap-2 text-sm px-4 py-2 rounded-xl bg-emerald-500 text-white hover:bg-emerald-600">
-              <Download className="w-4 h-4" /> Download
-            </button>
+            <>
+              <button onClick={() => datasetsApi.downloadClean(selectedDataset.id)}
+                className="flex items-center gap-2 text-sm px-4 py-2 rounded-xl bg-emerald-500 text-white hover:bg-emerald-600">
+                <Download className="w-4 h-4" /> Download
+              </button>
+              <button onClick={promoteCleaned} disabled={promoting}
+                className="flex items-center gap-2 text-sm px-4 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
+                {promoting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                Use Cleaned as Active Dataset
+              </button>
+            </>
           )}
         </div>
       </div>
+
+      {autoReasons.length > 0 && (
+        <Card className="p-4 border border-brand-200 dark:border-brand-800 bg-brand-50/40 dark:bg-brand-950/20">
+          <div className="flex items-center justify-between mb-2">
+            <p className="text-xs font-semibold text-brand-600 dark:text-brand-400 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" />
+              {language === 'ar' ? 'خطة التنظيف المقترحة بالذكاء الاصطناعي — اضغط Preview أو Apply:' : 'AI Auto-Clean Plan Ready — Click Preview or Apply:'}
+            </p>
+          </div>
+          <ul className="space-y-1 text-xs text-surface-700 dark:text-surface-300 list-disc list-inside">
+            {autoReasons.map((r, i) => (
+              <li key={i}>{language === 'ar' ? r.ar : r.en}</li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      {promoteSuccess && (
+        <div className="flex items-center gap-2 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-400 text-sm">
+          <CheckCircle2 className="w-4 h-4 flex-shrink-0" /> {promoteSuccess}
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center gap-2 p-3 rounded-xl bg-red-50 dark:bg-red-950/20 text-red-600 dark:text-red-400 text-sm">
@@ -238,9 +310,22 @@ export const CleaningPage: React.FC = () => {
       {result && (
         <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
           <Card className="p-5">
-            <div className="flex items-center gap-2 mb-4">
-              <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-              <h2 className="font-semibold text-sm">{(result as {previewMode?:boolean}).previewMode ? 'Preview Results' : 'Cleaning Applied Successfully'}</h2>
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-5 h-5 text-emerald-500" />
+                <h2 className="font-semibold text-sm">{result.previewMode ? 'Preview Results' : 'Cleaning Applied Successfully'}</h2>
+              </div>
+              {result.healthScoreBefore !== undefined && result.healthScoreAfter !== undefined && (
+                <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold">
+                  <span className="text-surface-500">Health Score:</span>
+                  <span className="text-amber-600 dark:text-amber-400">{result.healthScoreBefore}%</span>
+                  <ArrowRight className="w-3.5 h-3.5 text-emerald-500" />
+                  <span className="text-emerald-600 dark:text-emerald-400 text-sm">{result.healthScoreAfter}%</span>
+                  {result.healthScoreAfter > result.healthScoreBefore && (
+                    <Badge variant="green">+{result.healthScoreAfter - result.healthScoreBefore}%</Badge>
+                  )}
+                </div>
+              )}
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-4">
               {[

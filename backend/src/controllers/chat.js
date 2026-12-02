@@ -1,5 +1,6 @@
 const { query } = require('../db');
-const { chatWithDataset } = require('../services/ai');
+const { chatWithDataset, planDatasetQuery } = require('../services/ai');
+const { queryDataset } = require('../services/analysis');
 const { materialize, deleteTemporaryFile } = require('../services/storage');
 
 async function getSessions(req, res, next) {
@@ -45,7 +46,7 @@ async function getSession(req, res, next) {
     }
 
     const msgResult = await query(
-      'SELECT id, role, content, created_at FROM chat_messages WHERE session_id = $1 ORDER BY created_at ASC',
+      'SELECT id, role, content, metadata, created_at FROM chat_messages WHERE session_id = $1 ORDER BY created_at ASC',
       [req.params.id]
     );
 
@@ -59,6 +60,7 @@ async function getSession(req, res, next) {
           id: m.id,
           role: m.role,
           content: m.content,
+          metadata: m.metadata || null,
           timestamp: m.created_at,
         })),
         createdAt: session.created_at,
@@ -150,9 +152,10 @@ async function sendMessage(req, res, next) {
 
     // Get dataset context if available
     let datasetContext = {};
+    let activeDataset = null;
     if (session.dataset_id) {
       const dsResult = await query(
-        `SELECT d.name, d.file_path, d.storage_key, d.rows_count, d.columns_count, d.format, d.health_score,
+        `SELECT d.id, d.name, d.file_path, d.storage_key, d.rows_count, d.columns_count, d.format, d.health_score,
                 ar.result_data
          FROM datasets d
          LEFT JOIN analysis_results ar ON ar.dataset_id = d.id AND ar.result_type = 'summary'
@@ -168,6 +171,7 @@ async function sendMessage(req, res, next) {
       if (dsResult.rows.length === 0) return res.status(404).json({ error: 'Dataset not found' });
       if (dsResult.rows.length > 0) {
         const ds = dsResult.rows[0];
+        activeDataset = ds;
         let sampleRows = '';
 
         // قراءة عينة من الصفوف الأولى من الملف الحقيقي لتوفير سياق دقيق للذكاء الاصطناعي
@@ -204,13 +208,45 @@ async function sendMessage(req, res, next) {
       }
     }
 
+    // Python-Powered exact computation + inline chart when question requires calculations
+    let computedResult = null;
+    let messageMetadata = null;
+    if (activeDataset && datasetContext.columnSummary?.length > 0) {
+      try {
+        const plan = await planDatasetQuery(message, datasetContext);
+        if (plan.needsQuery && plan.querySpec) {
+          const querySource = await Promise.race([
+            materialize(activeDataset.storage_key, activeDataset.file_path),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Materialize timed out')), 10000)),
+          ]);
+          try {
+            computedResult = await queryDataset(activeDataset.id, querySource.path, plan.querySpec, {
+              format: activeDataset.format || 'csv',
+              requestId: req.id,
+            });
+            messageMetadata = {
+              computed: true,
+              matchedRows: computedResult.matchedRows,
+              totalRows: computedResult.totalRows,
+              chart: computedResult.chart || null,
+              table: (computedResult.rows || []).slice(0, 10),
+            };
+          } finally {
+            if (querySource?.temporary) await deleteTemporaryFile(querySource.path);
+          }
+        }
+      } catch (queryErr) {
+        console.warn('Python-powered chat query skipped (falling back to summary context):', queryErr.message);
+      }
+    }
+
     // Get AI response
-    const aiResponse = await chatWithDataset(messages, datasetContext);
+    const aiResponse = await chatWithDataset(messages, datasetContext, computedResult);
 
     // Save assistant message
     const aiMsgResult = await query(
-      'INSERT INTO chat_messages (session_id, role, content) VALUES ($1, $2, $3) RETURNING id, created_at',
-      [session.id, 'assistant', aiResponse]
+      'INSERT INTO chat_messages (session_id, role, content, metadata) VALUES ($1, $2, $3, $4) RETURNING id, created_at',
+      [session.id, 'assistant', aiResponse, messageMetadata ? JSON.stringify(messageMetadata) : null]
     );
 
     // Update session title if first message
@@ -226,6 +262,7 @@ async function sendMessage(req, res, next) {
         id: aiMsgResult.rows[0].id,
         role: 'assistant',
         content: aiResponse,
+        metadata: messageMetadata,
         timestamp: aiMsgResult.rows[0].created_at,
       },
     });

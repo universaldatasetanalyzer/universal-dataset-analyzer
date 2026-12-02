@@ -64,4 +64,25 @@ async function getClient() {
   return client;
 }
 
-module.exports = { query, getClient, pool, databaseInfo };
+async function ensureExtendedSchema() {
+  const statements = [
+    `ALTER TABLE datasets ADD COLUMN IF NOT EXISTS source_url TEXT`,
+    `ALTER TABLE datasets ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ`,
+    `ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS metadata JSONB`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS share_token VARCHAR(64)`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS is_public BOOLEAN DEFAULT false`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS brand_name VARCHAR(255)`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS brand_logo TEXT`,
+    `ALTER TABLE reports ADD COLUMN IF NOT EXISTS language VARCHAR(10) DEFAULT 'en'`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_share_token ON reports(share_token) WHERE share_token IS NOT NULL`,
+  ];
+  for (const sql of statements) {
+    try {
+      await pool.query(sql);
+    } catch (err) {
+      console.warn('Extended schema statement skipped:', err.message);
+    }
+  }
+}
+
+module.exports = { query, getClient, pool, databaseInfo, ensureExtendedSchema };

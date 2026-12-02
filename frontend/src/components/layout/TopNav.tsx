@@ -9,6 +9,7 @@ import { notificationsApi } from '../../services/api';
 const BREADCRUMB_MAP: Record<string, string> = {
   dashboard: 'Dashboard', upload: 'Upload Dataset', summary: 'Dataset Summary',
   quality: 'Data Quality', cleaning: 'Cleaning Wizard', visualize: 'Visualizations',
+  compare: 'Compare Datasets', forecast: 'Forecasting',
   insights: 'AI Insights', chat: 'Chat with Data', reports: 'Reports',
   billing: 'Billing', team: 'Team', settings: 'Settings',
 };
@@ -16,6 +17,7 @@ const BREADCRUMB_MAP: Record<string, string> = {
 const ARABIC_BREADCRUMBS: Record<string, string> = {
   dashboard: 'لوحة التحكم', upload: 'رفع البيانات', summary: 'ملخص البيانات',
   quality: 'جودة البيانات', cleaning: 'تنظيف البيانات', visualize: 'الرسوم البيانية',
+  compare: 'مقارنة الملفات', forecast: 'التنبؤ المستقبلي',
   insights: 'رؤى الذكاء الاصطناعي', chat: 'محادثة مع البيانات', reports: 'التقارير',
   billing: 'الفوترة', team: 'الفريق', settings: 'الإعدادات',
 };
@@ -45,17 +47,24 @@ export const TopNav: React.FC = () => {
     return () => document.removeEventListener('mousedown', handler);
   }, []);
 
+  const isRtl = language === 'ar';
+  const sidebarOffset = sidebarCollapsed ? 68 : 240;
+
   return (
     <header
-      className="fixed top-0 right-0 h-16 z-20 bg-white/80 dark:bg-surface-900/80 backdrop-blur-xl border-b border-surface-200 dark:border-surface-800 flex items-center px-6 gap-4"
-      style={{ left: sidebarCollapsed ? 68 : 240, transition: 'left 0.25s ease' }}
+      className="fixed top-0 h-16 z-20 bg-white/80 dark:bg-surface-900/80 backdrop-blur-xl border-b border-surface-200 dark:border-surface-800 flex items-center px-6 gap-4"
+      style={
+        isRtl
+          ? { right: sidebarOffset, left: 0, transition: 'right 0.25s ease' }
+          : { left: sidebarOffset, right: 0, transition: 'left 0.25s ease' }
+      }
     >
       {/* Breadcrumbs */}
       <div className="flex items-center gap-1.5 text-sm flex-1 min-w-0">
-        <Link to="/dashboard" className="text-surface-400 hover:text-surface-700 dark:hover:text-surface-300 transition-colors">{language === 'ar' ? 'الرئيسية' : 'Home'}</Link>
+        <Link to="/dashboard" className="text-surface-400 hover:text-surface-700 dark:hover:text-surface-300 transition-colors">{isRtl ? 'الرئيسية' : 'Home'}</Link>
         {segments.map((seg, i) => (
           <React.Fragment key={seg}>
-            <ChevronRight className="w-3.5 h-3.5 text-surface-400" />
+            <ChevronRight className={`w-3.5 h-3.5 text-surface-400 ${isRtl ? 'rotate-180' : ''}`} />
             <span className={i === segments.length - 1 ? 'font-medium text-surface-900 dark:text-surface-100 truncate' : 'text-surface-400 hover:text-surface-700 dark:hover:text-surface-300'}>
               {(language === 'ar' ? ARABIC_BREADCRUMBS : BREADCRUMB_MAP)[seg] || seg}
             </span>
@@ -95,7 +104,7 @@ export const TopNav: React.FC = () => {
           {showNotifs && (
             <motion.div
               initial={{ opacity: 0, y: 8, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 8, scale: 0.96 }}
-              className="absolute right-0 top-12 w-80 card shadow-xl z-50 overflow-hidden"
+              className={`absolute ${isRtl ? 'left-0' : 'right-0'} top-12 w-80 card shadow-xl z-50 overflow-hidden`}
             >
               <div className="flex items-center justify-between p-4 border-b border-surface-200 dark:border-surface-800">
                 <h3 className="font-semibold text-sm">{language === 'ar' ? 'الإشعارات' : 'Notifications'}</h3>
@@ -145,7 +154,7 @@ export const TopNav: React.FC = () => {
           {showUser && (
             <motion.div
               initial={{ opacity: 0, y: 8, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 8, scale: 0.96 }}
-              className="absolute right-0 top-12 w-52 card shadow-xl z-50 p-1.5"
+              className={`absolute ${isRtl ? 'left-0' : 'right-0'} top-12 w-52 card shadow-xl z-50 p-1.5`}
             >
               <div className="px-3 py-2 mb-1">
                 <p className="text-sm font-semibold">{displayName}</p>

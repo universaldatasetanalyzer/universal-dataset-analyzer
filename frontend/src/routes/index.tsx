@@ -11,6 +11,8 @@ import { SummaryPage } from '../pages/SummaryPage';
 import { QualityPage } from '../pages/QualityPage';
 import { CleaningPage } from '../pages/CleaningPage';
 import { VisualizePage } from '../pages/VisualizePage';
+import { ComparePage } from '../pages/ComparePage';
+import { ForecastPage } from '../pages/ForecastPage';
 import { InsightsPage } from '../pages/InsightsPage';
 import { ChatPage } from '../pages/ChatPage';
 import { ReportsPage } from '../pages/ReportsPage';
@@ -23,10 +25,10 @@ import { useStore } from '../store';
 
 // ── Role permissions map ──────────────────────────────────────────────────────
 const ROLE_PERMISSIONS: Record<string, string[]> = {
-  owner:   ['dashboard','upload','summary','quality','cleaning','visualize','insights','chat','reports','billing','team','settings'],
-  admin:   ['dashboard','upload','summary','quality','cleaning','visualize','insights','chat','reports','team','settings'],
-  analyst: ['dashboard','upload','summary','quality','cleaning','visualize','insights','chat','reports','settings'],
-  viewer:  ['dashboard','summary','quality','visualize','insights','chat','settings'],
+  owner:   ['dashboard','upload','summary','quality','cleaning','visualize','compare','forecast','insights','chat','reports','billing','team','settings'],
+  admin:   ['dashboard','upload','summary','quality','cleaning','visualize','compare','forecast','insights','chat','reports','team','settings'],
+  analyst: ['dashboard','upload','summary','quality','cleaning','visualize','compare','forecast','insights','chat','reports','settings'],
+  viewer:  ['dashboard','summary','quality','visualize','compare','forecast','insights','chat','settings'],
 };
 
 // ── Guards ────────────────────────────────────────────────────────────────────
@@ -76,6 +78,8 @@ const router = createBrowserRouter([
       { path: '/quality',    element: <RequireRole permKey="quality"><QualityPage /></RequireRole> },
       { path: '/cleaning',   element: <RequireRole permKey="cleaning"><CleaningPage /></RequireRole> },
       { path: '/visualize',  element: <RequireRole permKey="visualize"><VisualizePage /></RequireRole> },
+      { path: '/compare',    element: <RequireRole permKey="compare"><ComparePage /></RequireRole> },
+      { path: '/forecast',   element: <RequireRole permKey="forecast"><ForecastPage /></RequireRole> },
       { path: '/insights',   element: <RequireRole permKey="insights"><InsightsPage /></RequireRole> },
       { path: '/chat',       element: <RequireRole permKey="chat"><ChatPage /></RequireRole> },
       { path: '/reports',    element: <RequireRole permKey="reports"><ReportsPage /></RequireRole> },
